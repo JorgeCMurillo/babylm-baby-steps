@@ -40,6 +40,10 @@ python scripts/analysis/word2vec/eval_ewok_word2vec.py \
   --config configs/analysis/word2vec/eval_google_news_ewok.yaml
 ```
 
+The Google News config is case-preserving by default because those vectors are
+case-sensitive. This is the default baseline setting used for the headline
+Google News context-sensitivity score.
+
 Evaluate a BabyLM-trained model:
 
 ```bash

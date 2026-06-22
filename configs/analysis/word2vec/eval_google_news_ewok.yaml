@@ -9,7 +9,7 @@ ewok:
   path: external/babylm-eval/strict/evaluation_data/fast_eval/ewok_fast
 
 preprocessing:
-  lowercase: true
+  lowercase: false
   split_sentences: true
   min_token_length: 1
 
