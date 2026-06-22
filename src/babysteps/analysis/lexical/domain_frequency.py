@@ -207,6 +207,12 @@ def _frequency_sort_key(value: Any) -> tuple[int, float]:
     return (0, -number)
 
 
+def _format_count_label(value: float) -> str:
+    if value.is_integer():
+        return f"n={int(value):,}"
+    return f"n={value:,.2f}"
+
+
 def write_domain_frequency_csv(rows: list[dict[str, Any]], path: str | Path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -258,10 +264,28 @@ def plot_domain_frequency_rows(
 
         numeric_values = [value for value, missing in zip(frequencies, is_nan) if not missing]
         y_max = max(numeric_values) if numeric_values else 1.0
-        ax.set_ylim(0, y_max * 1.15 if y_max > 0 else 1.0)
+        ax.set_ylim(0, y_max * 1.25 if y_max > 0 else 1.0)
         if log_y and any(value > 0 for value in numeric_values):
             ax.set_yscale("log")
-            ax.set_ylim(max(0.5, min(value for value in numeric_values if value > 0) * 0.8), y_max * 1.4)
+            ax.set_ylim(max(0.5, min(value for value in numeric_values if value > 0) * 0.8), y_max * 1.8)
+
+        for bar, value, missing in zip(bars, frequencies, is_nan):
+            if missing:
+                continue
+            label_y = value
+            if log_y and value <= 0:
+                label_y = ax.get_ylim()[0]
+            ax.annotate(
+                _format_count_label(value),
+                xy=(bar.get_x() + bar.get_width() / 2, label_y),
+                xytext=(0, 4),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                rotation=90,
+                color="#9a9a9a",
+                fontsize=7,
+            )
 
         for index, missing in enumerate(is_nan):
             if missing:
