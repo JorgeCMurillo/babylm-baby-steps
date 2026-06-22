@@ -47,6 +47,21 @@ python scripts/analysis/benchmark_spacy_pipe.py \
   --n-processes 1,2,4
 ```
 
+Word2Vec EWoK probes:
+
+```bash
+python scripts/analysis/word2vec/train_word2vec.py \
+  --config configs/analysis/word2vec/train_babylm2026_strict_small.yaml
+
+python scripts/analysis/word2vec/eval_ewok_word2vec.py \
+  --config configs/analysis/word2vec/eval_google_news_ewok.yaml
+
+python scripts/analysis/word2vec/compare_ewok_word2vec.py \
+  --left /path/to/google_news_eval \
+  --right /path/to/babylm_eval \
+  --output-dir /path/to/comparison
+```
+
 Removed deprecated aliases:
 
 ```text

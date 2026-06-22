@@ -24,6 +24,11 @@ analysis = [
     "matplotlib>=3.7,<4",
     "spacy>=3.7,<4",
 ]
+word2vec = [
+    "gensim>=4.3,<5",
+    "matplotlib>=3.7,<4",
+    "scipy>=1.10,<2",
+]
 eval = [
     "lm-eval>=0.4,<0.5",
     "statsmodels>=0.14,<0.15",
