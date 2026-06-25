@@ -105,15 +105,19 @@ def load_domain_rows(
                 panel = "average"
             else:
                 continue
+            row_score_reduction = row.get("score_reduction", "")
+            series = row.get("run_name") or row.get("checkpoint") or "score"
+            if row_score_reduction and score_reduction is None:
+                series = f"{series} ({row_score_reduction})"
 
             rows.append(
                 {
                     "panel": panel,
-                    "series": row.get("run_name") or row.get("checkpoint") or "score",
+                    "series": series,
                     "step": step,
                     "score": score,
                     "items": parse_optional_int(row.get("items")),
-                    "score_reduction": row.get("score_reduction", ""),
+                    "score_reduction": row_score_reduction,
                     "summary_csv": str(summary_csv),
                 }
             )

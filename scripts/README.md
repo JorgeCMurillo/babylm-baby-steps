@@ -9,8 +9,6 @@ scripts/eval/                                      evaluation launchers and wrap
 scripts/sweeps/                                    training sweep launchers
 scripts/analysis/                                  plotting, result summaries, and lexical reports
 scripts/hf/                                        Hugging Face download/upload helpers
-scripts/synthetic_data_generation/material_world/  material-world synthetic generation, audit, and review utilities
-scripts/material_world/                            older material-world compatibility entrypoints
 ```
 
 The root-level Python scripts are compatibility shims for older commands. New
@@ -47,21 +45,6 @@ python scripts/analysis/benchmark_spacy_pipe.py \
   --n-processes 1,2,4
 ```
 
-Word2Vec EWoK probes:
-
-```bash
-python scripts/analysis/word2vec/train_word2vec.py \
-  --config configs/analysis/word2vec/train_babylm2026_strict_small.yaml
-
-python scripts/analysis/word2vec/eval_ewok_word2vec.py \
-  --config configs/analysis/word2vec/eval_google_news_ewok.yaml
-
-python scripts/analysis/word2vec/compare_ewok_word2vec.py \
-  --left /path/to/google_news_eval \
-  --right /path/to/babylm_eval \
-  --output-dir /path/to/comparison
-```
-
 EWoK LM context-sensitivity diagnostics:
 
 ```bash
@@ -76,7 +59,7 @@ python scripts/analysis/plot_ewok_context_dynamics.py \
 The same evaluator can run during training by adding a top-level config block:
 
 ```yaml
-ewok_context_sensitivity:
+ewok_context_sensitivity_full:
   enabled: true
   every_steps: 500
   batch_size: 64
@@ -95,16 +78,16 @@ If that folder is absent, EWoK evaluation fails loudly. For fast eval, override
 `data_dir` explicitly:
 
 ```yaml
-ewok_context_sensitivity:
+ewok_context_sensitivity_full:
   data_dir: external/babylm-eval/strict/evaluation_data/fast_eval/ewok_fast
 ```
 
 During training, EWoK context-sensitivity outputs are written under:
 
 ```text
-<run_dir>/benchmarks/ewok/context_items.jsonl
-<run_dir>/benchmarks/ewok/context_summary.csv
-<run_dir>/benchmarks/ewok/context_domain_dynamics.png
+<run_dir>/benchmarks/ewok_full/context_items.jsonl
+<run_dir>/benchmarks/ewok_full/context_summary.csv
+<run_dir>/benchmarks/ewok_full/context_domain_dynamics.png
 ```
 
 Benchmark plot x-axis:
@@ -133,7 +116,7 @@ training tokens:
 logging:
   benchmark_plot_x_axis: words_seen
   estimate_words_per_token: true
-  words_per_token_sample_tokens: 2048
+  words_per_token_sample_tokens: 4096
 ```
 
 If `benchmark_plot_x_axis: words_seen` is set without an explicit conversion,
@@ -142,6 +125,22 @@ and is written back into the saved run config.
 
 `benchmark_plot_x_axis` can be `step`, `tokens_seen`, or `words_seen`. The
 standalone plotting scripts accept the same choice with `--x-axis`.
+
+Benchmark diagnostics can be scheduled by optimizer-update step, by estimated
+training words, or by both. For example:
+
+```yaml
+logging:
+  estimate_words_per_token: true
+
+entity_tracking_likelihood:
+  enabled: true
+  every_words: 1000000
+```
+
+Validation loss also accepts `logging.eval_every_words`. Word-based scheduling
+uses `words_seen = tokens_seen * words_per_token`; if no conversion is supplied,
+training estimates it automatically when a word interval is configured.
 
 BLiMP likelihood diagnostics:
 
@@ -267,6 +266,20 @@ During training, COMPS likelihood outputs are written under:
 <run_dir>/benchmarks/comps/subtask_dynamics.png
 <run_dir>/benchmarks/comps/negative_sample_type_dynamics.png
 ```
+
+MNTP Hugging Face likelihood diagnostics:
+
+```bash
+python scripts/eval/eval_mntp_likelihood_hf.py \
+  --model BabyLM-community/babylm-baseline-10m-gpt-bert-causal-focus \
+  --trust-remote-code \
+  --score-reduction both
+```
+
+This mirrors the BabyLM zero-shot MNTP convention: mask each scored token and
+read that token's log probability from the previous position's logits. It writes
+one summary CSV and, unless `--no-items` is set, one per-item JSONL under the
+chosen output directory.
 
 Removed deprecated aliases:
 

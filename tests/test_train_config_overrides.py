@@ -4,9 +4,15 @@ from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from babysteps.cli import build_token_shards as token_shard_builder
 from babysteps.cli import train_causal_lm as train_script
+from babysteps.training.causal_lm_loop import (
+    advance_word_interval,
+    validate_every_words,
+    word_interval_due,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -284,6 +290,42 @@ def test_estimate_words_per_token_uses_raw_chunk_token_count() -> None:
     assert estimate["words_per_token"] == 3 / 5
 
 
+def test_default_words_per_token_sample_tokens_is_4096() -> None:
+    train_script = load_train_script_module()
+
+    assert train_script.DEFAULT_WORDS_PER_TOKEN_SAMPLE_TOKENS == 4096
+
+
+def test_read_every_words_accepts_positive_values() -> None:
+    train_script = load_train_script_module()
+
+    assert train_script.read_every_words(
+        {"every_words": 1_000_000},
+        "entity_tracking_likelihood",
+    ) == 1_000_000.0
+    assert train_script.read_every_words({}, "entity_tracking_likelihood") is None
+
+    with pytest.raises(ValueError, match="every_words must be positive"):
+        train_script.read_every_words({"every_words": 0}, "entity_tracking_likelihood")
+
+
+def test_word_interval_helpers_advance_past_current_progress() -> None:
+    assert validate_every_words("toy_every_words", 1000) == 1000.0
+    assert word_interval_due(words_seen=999.0, next_words=1000.0) is False
+    assert word_interval_due(words_seen=1000.0, next_words=1000.0) is True
+    assert (
+        advance_word_interval(
+            next_words=1000.0,
+            every_words=1000.0,
+            words_seen=2500.0,
+        )
+        == 3000.0
+    )
+
+    with pytest.raises(ValueError, match="toy_every_words must be positive"):
+        validate_every_words("toy_every_words", -1)
+
+
 def test_sample_training_token_ids_reads_token_shard_prefix(tmp_path: Path) -> None:
     train_script = load_train_script_module()
     shard = tmp_path / "train_000000.bin"
@@ -359,6 +401,33 @@ def test_cli_config_override_keeps_yaml_bool_aliases_as_strings() -> None:
     assert config["training"]["mixed_precision"] == "no"
     assert config["model"]["note"] == "off"
     assert config["model"]["enabled"] is False
+
+
+def test_read_score_reductions_accepts_single_both_and_lists() -> None:
+    train_script = load_train_script_module()
+
+    assert train_script.read_score_reductions({}, "blimp_likelihood") == ("sum",)
+    assert train_script.read_score_reductions(
+        {"score_reduction": "mean"},
+        "blimp_likelihood",
+    ) == ("mean",)
+    assert train_script.read_score_reductions(
+        {"score_reduction": "both"},
+        "blimp_likelihood",
+    ) == ("sum", "mean")
+    assert train_script.read_score_reductions(
+        {"score_reduction": ["mean", "sum", "mean"]},
+        "blimp_likelihood",
+    ) == ("mean", "sum")
+
+
+def test_benchmark_eval_at_start_default_is_enabled() -> None:
+    train_script = load_train_script_module()
+    config = {"logging": {}}
+
+    assert config["logging"].get("benchmark_eval_at_start", True) is True
+    train_script.apply_config_override(config, "logging.benchmark_eval_at_start=false")
+    assert config["logging"]["benchmark_eval_at_start"] is False
 
 
 def test_cli_config_override_rejects_non_mapping_path() -> None:
