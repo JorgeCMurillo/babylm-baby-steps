@@ -25,6 +25,29 @@ def load_token_shard_builder_module():
     return token_shard_builder
 
 
+def test_checkpoint_word_milestones_use_official_revision_names() -> None:
+    assert train_script.read_checkpoint_word_milestones(
+        {"word_milestones_millions": [1, 9, 10, 100, 1000]}
+    ) == (
+        (1_000_000.0, "chck_1M"),
+        (9_000_000.0, "chck_9M"),
+        (10_000_000.0, "chck_10M"),
+        (100_000_000.0, "chck_100M"),
+        (1_000_000_000.0, "chck_1000M"),
+    )
+
+
+@pytest.mark.parametrize(
+    "milestones",
+    ([0], [2, 1], [1, 1], [1.5], "1,2"),
+)
+def test_checkpoint_word_milestones_reject_invalid_values(milestones) -> None:
+    with pytest.raises(ValueError):
+        train_script.read_checkpoint_word_milestones(
+            {"word_milestones_millions": milestones}
+        )
+
+
 def test_env_expansion_supports_shell_style_defaults(monkeypatch) -> None:
     train_script = load_train_script_module()
     monkeypatch.delenv("BABYSTEPS_CACHE_DIR", raising=False)
@@ -175,6 +198,36 @@ def test_gpt2_strict_small_train_config_paths_can_use_env_roots(monkeypatch) -> 
         config["tokenizer"]["name"]
         == "/cache/tokenizers/babylm2026_strict_small_byte_bpe_16384"
     )
+
+
+def test_gpt2_strict_small_submission_config_has_official_milestones() -> None:
+    train_script = load_train_script_module()
+    config = train_script.load_yaml_config(
+        ROOT
+        / "configs"
+        / "train"
+        / "gpt2_8l512_bpe16384_babylm2026_strict_small_muon_submission_seed42.yaml"
+    )
+
+    expected_millions = [*range(1, 11), *range(20, 101, 10)]
+    checkpoint_config = config["checkpointing"]
+
+    assert config["run"]["append_timestamp"] is False
+    assert config["training"]["epochs"] == 10
+    assert config["training"]["batch_size"] == 32
+    assert config["data"]["seq_len"] == 1024
+    assert config["progress"]["words_per_token"] == pytest.approx(
+        100_000_000 / 161_546_240
+    )
+    assert checkpoint_config["save_every_epochs"] == 0
+    assert checkpoint_config["word_milestones_millions"] == expected_millions
+    assert checkpoint_config["save_final"] is True
+    assert [
+        checkpoint_name
+        for _, checkpoint_name in train_script.read_checkpoint_word_milestones(
+            checkpoint_config
+        )
+    ] == [f"chck_{millions}M" for millions in expected_millions]
 
 
 def test_gpt2_slip_bridge_mix_configs_use_strict_small_tokenizer_and_mix_shards(monkeypatch) -> None:
@@ -604,6 +657,30 @@ def test_benchmark_eval_at_start_default_is_enabled() -> None:
     assert config["logging"].get("benchmark_eval_at_start", True) is True
     train_script.apply_config_override(config, "logging.benchmark_eval_at_start=false")
     assert config["logging"]["benchmark_eval_at_start"] is False
+
+
+def test_benchmark_eval_mode_defaults_to_scheduled_and_accepts_final_only() -> None:
+    train_script = load_train_script_module()
+    config = {"logging": {}}
+
+    assert (
+        train_script.normalize_benchmark_eval_mode(
+            config["logging"].get("benchmark_eval_mode", "scheduled")
+        )
+        == "scheduled"
+    )
+    train_script.apply_config_override(
+        config,
+        "logging.benchmark_eval_mode=final_only",
+    )
+    assert (
+        train_script.normalize_benchmark_eval_mode(
+            config["logging"]["benchmark_eval_mode"]
+        )
+        == "final_only"
+    )
+    with pytest.raises(ValueError, match="benchmark_eval_mode"):
+        train_script.normalize_benchmark_eval_mode("sometimes")
 
 
 def test_cli_config_override_rejects_non_mapping_path() -> None:

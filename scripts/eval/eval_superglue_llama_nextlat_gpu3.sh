@@ -174,12 +174,16 @@ run_task() {
 
 summarize_model() {
   local name="$1"
-  local results_dir="$2"
+  local checkpoint="$2"
+  local results_dir="$3"
+  local model_name
+  model_name="$(basename "$checkpoint")"
   local summary_log="${LOG_DIR}/${name}_summary_ftseed${FINETUNE_SEED}.log"
   local command=(
     conda run --no-capture-output -n "$CONDA_ENV"
     python "$ROOT/scripts/eval/summarize_superglue_finetune.py"
     --results-dir "$results_dir"
+    --model-name "$model_name"
     --tasks "${TASKS[@]}"
   )
 
@@ -232,7 +236,7 @@ run_model() {
   done
 
   cd "$ROOT"
-  summarize_model "$name" "$results_dir"
+  summarize_model "$name" "$checkpoint" "$results_dir"
 }
 
 if [[ "$DRY_RUN" != "1" ]]; then

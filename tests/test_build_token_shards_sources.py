@@ -11,6 +11,17 @@ def test_dataset_kind_defaults_to_hf() -> None:
     assert build_token_shards.dataset_kind({}) == "hf"
 
 
+def test_encode_document_uint16_supports_sid_eos_only_streams() -> None:
+    encoded = build_token_shards.encode_document_uint16(
+        [5, 6],
+        bos_token_id=1,
+        eos_token_id=2,
+        document_format="eos_only",
+    )
+
+    assert encoded.tolist() == [5, 6, 2]
+
+
 def test_iter_dataset_rows_supports_local_jsonl(tmp_path) -> None:
     path = tmp_path / "train.jsonl"
     rows = [{"text": "hello"}, {"text": "world"}]

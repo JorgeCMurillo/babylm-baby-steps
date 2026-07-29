@@ -137,17 +137,26 @@ def test_llama_muon_smoke_trains_evals_and_saves(tmp_path: Path) -> None:
         eval_every_steps=1,
         eval_max_batches=1,
         save_every_epochs=1,
+        checkpoint_word_milestones=((1.0, "chck_1M"), (2.0, "chck_2M")),
         save_final=True,
         profile_optimizer_steps=True,
+        words_per_token=0.125,
     )
 
     assert any(record["type"] == "train" for record in history)
     assert any(record["type"] == "validation" for record in history)
     assert any(record["type"] == "epoch" for record in history)
+    assert [
+        record["checkpoint_name"]
+        for record in history
+        if record["type"] == "checkpoint"
+    ] == ["chck_1M", "chck_2M"]
     assert any("optimizer_step_ms" in record for record in history)
     assert (tmp_path / "metrics_history.json").exists()
     assert (tmp_path / "checkpoint-epoch-0001" / "config.json").exists()
     assert (tmp_path / "checkpoint-epoch-0001" / "model.safetensors").exists()
+    assert (tmp_path / "chck_1M" / "model.safetensors").exists()
+    assert (tmp_path / "chck_2M" / "model.safetensors").exists()
     assert (tmp_path / "final" / "config.json").exists()
     assert (tmp_path / "final" / "model.safetensors").exists()
 

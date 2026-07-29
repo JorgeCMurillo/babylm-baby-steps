@@ -270,6 +270,7 @@ def test_train_causal_lm_runs_causal_likelihood_benchmarks_and_writes_items(
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     batches = [
         make_batch(torch.tensor([[1, 3, 5, 2], [1, 4, 6, 2]])),
+        make_batch(torch.tensor([[1, 4, 6, 2], [1, 3, 5, 2]])),
     ]
     train_loader = DataLoader(BatchDataset(batches), batch_size=None)
     val_loader = DataLoader(BatchDataset(batches), batch_size=None)
@@ -295,7 +296,7 @@ def test_train_causal_lm_runs_causal_likelihood_benchmarks_and_writes_items(
         eval_every_steps=0,
         save_every_epochs=None,
         save_final=False,
-        benchmark_eval_at_start=False,
+        benchmark_eval_mode="final_only",
         blimp_likelihood_items={"blimp": [object()]},
         blimp_likelihood_every_steps=1,
         blimp_likelihood_score_reductions=("sum",),
@@ -331,4 +332,6 @@ def test_train_causal_lm_runs_causal_likelihood_benchmarks_and_writes_items(
         ).splitlines()[0]
     )
     assert blimp_item["run_name"] == "toy_llama"
-    assert blimp_item["step"] == 1
+    assert blimp_item["step"] == 2
+    assert blimp_item["at_end"] is True
+    assert blimp_item["checkpoint_name"] == "final"

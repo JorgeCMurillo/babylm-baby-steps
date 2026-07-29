@@ -52,6 +52,25 @@ def test_token_shard_loader_respects_max_blocks(tmp_path) -> None:
     assert len(dataset) == 2
 
 
+def test_token_shard_loader_can_span_shard_boundaries(tmp_path) -> None:
+    _write_shard(tmp_path / "train_000000.bin", range(9))
+    _write_shard(tmp_path / "train_000001.bin", range(9, 17))
+
+    loader, dataset = build_token_shard_loader(
+        tmp_path,
+        split="train",
+        batch_size=2,
+        seq_len=4,
+        shuffle=False,
+        span_shards=True,
+    )
+
+    assert len(dataset) == 2
+    batches = list(loader)
+    assert batches[1][0].tolist() == [[8, 9, 10, 11], [12, 13, 14, 15]]
+    assert batches[1][1].tolist() == [[9, 10, 11, 12], [13, 14, 15, 16]]
+
+
 def test_token_shard_loader_requires_matching_split(tmp_path) -> None:
     _write_shard(tmp_path / "train_000000.bin", range(17))
 

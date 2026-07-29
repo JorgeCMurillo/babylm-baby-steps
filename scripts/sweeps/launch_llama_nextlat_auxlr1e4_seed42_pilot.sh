@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Launch the seed-42 auxiliary-LR/NextLat pilot as two dependency-aware tmux
-# queues on physical GPUs 3 and 4.
+# queues on physical GPUs 3 and 0.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -12,7 +12,8 @@ RUNS_DIR="${BABYSTEPS_RUNS_DIR:-$HOME/babylm-baby-steps-runs}"
 CAMPAIGN_ROOT="${BABYSTEPS_PILOT_ROOT:-${RUNS_DIR}/experiments/llama_nextlat_auxlr1e4_seed42_pilot}"
 WORKER="scripts/sweeps/run_llama_nextlat_auxlr1e4_seed42_pilot_worker.sh"
 SESSION_GPU3="${BABYSTEPS_TMUX_SESSION_GPU3:-llama_nl_aux1e4_s42_g3}"
-SESSION_GPU4="${BABYSTEPS_TMUX_SESSION_GPU4:-llama_nl_aux1e4_s42_g4}"
+SESSION_GPU0="${BABYSTEPS_TMUX_SESSION_GPU0:-llama_nl_aux1e4_s42_g0}"
+ALLOW_BUSY_GPU0="${BABYSTEPS_ALLOW_BUSY_GPU0:-0}"
 DRY_RUN="${BABYSTEPS_DRY_RUN:-0}"
 
 for path in \
@@ -28,40 +29,44 @@ if ! command -v tmux >/dev/null; then
   echo "tmux is not installed." >&2
   exit 1
 fi
-for session in "$SESSION_GPU3" "$SESSION_GPU4"; do
+for session in "$SESSION_GPU3" "$SESSION_GPU0"; do
   if tmux has-session -t "$session" 2>/dev/null; then
     echo "tmux session already exists: ${session}" >&2
     exit 1
   fi
 done
 
-mkdir -p "${CAMPAIGN_ROOT}/logs/gpu3" "${CAMPAIGN_ROOT}/logs/gpu4"
+mkdir -p "${CAMPAIGN_ROOT}/logs/gpu3" "${CAMPAIGN_ROOT}/logs/gpu0"
 queue_log_gpu3="${CAMPAIGN_ROOT}/logs/gpu3/queue.log"
-queue_log_gpu4="${CAMPAIGN_ROOT}/logs/gpu4/queue.log"
+queue_log_gpu0="${CAMPAIGN_ROOT}/logs/gpu0/queue.log"
 
 printf -v command_gpu3 \
   'exec env BABYSTEPS_GPU=3 BABYSTEPS_RUNS_DIR=%q BABYSTEPS_PILOT_ROOT=%q bash %q gpu3 2>&1 | tee -a %q' \
   "$RUNS_DIR" "$CAMPAIGN_ROOT" "$WORKER" "$queue_log_gpu3"
-printf -v command_gpu4 \
-  'exec env BABYSTEPS_GPU=4 BABYSTEPS_RUNS_DIR=%q BABYSTEPS_PILOT_ROOT=%q bash %q gpu4 2>&1 | tee -a %q' \
-  "$RUNS_DIR" "$CAMPAIGN_ROOT" "$WORKER" "$queue_log_gpu4"
+printf -v command_gpu0 \
+  'exec env BABYSTEPS_GPU=0 BABYSTEPS_ALLOW_BUSY_GPU=%q BABYSTEPS_RUNS_DIR=%q BABYSTEPS_PILOT_ROOT=%q bash %q eval 2>&1 | tee -a %q' \
+  "$ALLOW_BUSY_GPU0" "$RUNS_DIR" "$CAMPAIGN_ROOT" "$WORKER" "$queue_log_gpu0"
 
 echo "Seed-42 auxiliary-LR/NextLat SuperGLUE pilot"
 echo "  GPU 3: train h2 at base LR 1e-4 / dynamics LR 4e-4, then FT at 1e-5"
-echo "  GPU 4: existing baseline FT at 1e-5, then new h2 FT at 3e-5"
+echo "  GPU 0: existing baseline FT at 1e-5, then new h2 FT at 3e-5"
 echo "  reused result: existing baseline FT at 3e-5"
 echo "  campaign root: ${CAMPAIGN_ROOT}"
-echo "  sessions: ${SESSION_GPU3}, ${SESSION_GPU4}"
-echo "  safety: each worker waits for its physical GPU to have no compute process"
+echo "  sessions: ${SESSION_GPU3}, ${SESSION_GPU0}"
+if [[ "$ALLOW_BUSY_GPU0" == "1" ]]; then
+  echo "  GPU 0 sharing: enabled"
+else
+  echo "  safety: each worker waits for its physical GPU to have no compute process"
+fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   printf 'tmux new-session -d -s %q -c %q %q\n' "$SESSION_GPU3" "$ROOT" "$command_gpu3"
-  printf 'tmux new-session -d -s %q -c %q %q\n' "$SESSION_GPU4" "$ROOT" "$command_gpu4"
+  printf 'tmux new-session -d -s %q -c %q %q\n' "$SESSION_GPU0" "$ROOT" "$command_gpu0"
   exit 0
 fi
 
 tmux new-session -d -s "$SESSION_GPU3" -c "$ROOT" "$command_gpu3"
-tmux new-session -d -s "$SESSION_GPU4" -c "$ROOT" "$command_gpu4"
+tmux new-session -d -s "$SESSION_GPU0" -c "$ROOT" "$command_gpu0"
 
 echo "Attach with: tmux attach -t ${SESSION_GPU3}"
-echo "Attach with: tmux attach -t ${SESSION_GPU4}"
+echo "Attach with: tmux attach -t ${SESSION_GPU0}"

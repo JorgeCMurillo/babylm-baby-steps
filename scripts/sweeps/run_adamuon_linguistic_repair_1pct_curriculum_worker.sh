@@ -10,9 +10,11 @@ GPU="${BABYSTEPS_GPU:-0}"
 RUNS_DIR="${BABYSTEPS_RUNS_DIR:-$HOME/babylm-baby-steps-runs}"
 CONFIG="${BABYSTEPS_CONFIG:-configs/train/gpt_bert_baseline_mixed_babylm2026_strict_small_adamuon_lr0p02_aux0p006_tailavg_seed42.yaml}"
 REPAIR_EXPERIMENT_ROOT="${BABYSTEPS_LINGUISTIC_REPAIR_EXPERIMENT_ROOT:-${RUNS_DIR}/experiments/gpt_bert_linguistic_repair_dose_response_v1}"
-SHARDS_DIR="${BABYSTEPS_LINGUISTIC_REPAIR_SHARDS_DIR:-${REPAIR_EXPERIMENT_ROOT}/data/token_shards/repair_1pct}"
-CAMPAIGN_ROOT="${BABYSTEPS_CAMPAIGN_ROOT:-${RUNS_DIR}/experiments/adamuon_linguistic_repair_1pct_curriculum_superglue}"
+REPAIR_DOSE="${BABYSTEPS_LINGUISTIC_REPAIR_DOSE:-1pct}"
+SHARDS_DIR="${BABYSTEPS_LINGUISTIC_REPAIR_SHARDS_DIR:-${REPAIR_EXPERIMENT_ROOT}/data/token_shards/repair_${REPAIR_DOSE}}"
+CAMPAIGN_ROOT="${BABYSTEPS_CAMPAIGN_ROOT:-${RUNS_DIR}/experiments/adamuon_linguistic_repair_${REPAIR_DOSE}_curriculum_superglue}"
 EVAL_SCRIPT="scripts/eval/eval_superglue_llama_nextlat_gpu3.sh"
+GLOBAL_PIQA_SCRIPT="scripts/eval/eval_global_piqa_local_checkpoint.sh"
 FINETUNE_SEED="${BABYSTEPS_FINETUNE_SEED:-42}"
 FINETUNE_LRS=(${BABYSTEPS_SUPERGLUE_LRS:-3e-5 8e-5})
 TASKS="${BABYSTEPS_SUPERGLUE_TASKS:-boolq multirc rte wsc mrpc qqp mnli}"
@@ -27,7 +29,11 @@ if [[ ! "$GPU" =~ ^[0-9]+$ ]]; then
   echo "BABYSTEPS_GPU must be a non-negative physical GPU index; got GPU=${GPU}." >&2
   exit 2
 fi
-for path in "$CONFIG" "$EVAL_SCRIPT" "${SHARDS_DIR}/meta.json" "${SHARDS_DIR}/condition_manifest.json"; do
+if [[ "$REPAIR_DOSE" != "1pct" && "$REPAIR_DOSE" != "1p5pct" ]]; then
+  echo "BABYSTEPS_LINGUISTIC_REPAIR_DOSE must be 1pct or 1p5pct; got ${REPAIR_DOSE}." >&2
+  exit 2
+fi
+for path in "$CONFIG" "$EVAL_SCRIPT" "$GLOBAL_PIQA_SCRIPT" "${SHARDS_DIR}/meta.json" "${SHARDS_DIR}/condition_manifest.json"; do
   if [[ ! -f "$path" ]]; then
     echo "Missing required file: $path" >&2
     exit 1
@@ -60,7 +66,7 @@ trap mark_exit EXIT
 
 mkdir -p "${CAMPAIGN_ROOT}/logs/gpu${GPU}" "${CAMPAIGN_ROOT}/status"
 
-echo "AdamMuon 1% linguistic-repair curriculum + SuperGLUE campaign"
+echo "AdamMuon ${REPAIR_DOSE} linguistic-repair curriculum + full evaluation campaign"
 echo "  physical GPU: ${GPU}"
 echo "  pretraining seeds: ${SEEDS[*]}"
 echo "  data: ${SHARDS_DIR}"
@@ -70,10 +76,11 @@ echo "  pretraining eval: validation loss once, after epoch 10"
 echo "  disabled: startup/periodic benchmarks, plots, and epoch checkpoints"
 echo "  objective mix: 1 causal step : 1 masked step"
 echo "  evaluated checkpoint: final-20% tail average"
+echo "  zero-shot: BLIMP, BLIMP Supplement, Entity Tracking, COMPS, EWoK, GlobalPIQA"
 echo "  SuperGLUE: ${TASKS}; LRs ${FINETUNE_LRS[*]}; fine-tuning seed ${FINETUNE_SEED}"
 
 for seed in "${SEEDS[@]}"; do
-  run_name="adamuon-10m-mixed-linguistic-repair1pct-lr0.02-aux0.006-s${seed}-curriculum-tailavg"
+  run_name="adamuon-10m-mixed-linguistic-repair${REPAIR_DOSE}-lr0.02-aux0.006-s${seed}-curriculum-tailavg"
   run_dir="${RUNS_DIR}/training/${run_name}"
   final_checkpoint="${run_dir}/final"
   eval_checkpoint="${run_dir}/model_tail_avg"
@@ -133,9 +140,32 @@ for seed in "${SEEDS[@]}"; do
     touch "${CURRENT_STATUS_BASE}.pretrained"
   fi
 
+  global_piqa_root="${CAMPAIGN_ROOT}/global_piqa/pretrain_seed_${seed}/checkpoint_tailavg"
+  global_piqa_summary="${global_piqa_root}/global_piqa_summary.json"
+  if [[ -f "$global_piqa_summary" ]]; then
+    echo "[skip] completed GlobalPIQA eval: ${global_piqa_summary}"
+  else
+    echo "[GlobalPIQA] pretraining seed=${seed} checkpoint=tailavg"
+    global_piqa_command=(
+      env
+      "BABYSTEPS_GLOBAL_PIQA_GPU=${GPU}"
+      "BABYSTEPS_CONDA_ENV=${CONDA_ENV}"
+      bash "$GLOBAL_PIQA_SCRIPT"
+      "$eval_checkpoint"
+      "$global_piqa_root"
+    )
+    if [[ "$DRY_RUN" == "1" ]]; then
+      printf '+'
+      printf ' %q' "${global_piqa_command[@]}"
+      printf '\n'
+    else
+      "${global_piqa_command[@]}"
+    fi
+  fi
+
   for lr in "${FINETUNE_LRS[@]}"; do
     lr_slug="$(slug "$lr")"
-    model_name="gptbert_adamuon_repair1pct_curriculum_ptseed${seed}_tailavg_ftseed${FINETUNE_SEED}_lr${lr_slug}"
+    model_name="gptbert_adamuon_repair${REPAIR_DOSE}_curriculum_ptseed${seed}_tailavg_ftseed${FINETUNE_SEED}_lr${lr_slug}"
     arm_root="${CAMPAIGN_ROOT}/finetuning/pretrain_seed_${seed}/checkpoint_tailavg/lr_${lr}/finetune_seed_${FINETUNE_SEED}"
     arm_logs="${CAMPAIGN_ROOT}/logs/gpu${GPU}/finetuning/pretrain_seed_${seed}/checkpoint_tailavg/lr_${lr}/finetune_seed_${FINETUNE_SEED}"
     summary="${arm_root}/${model_name}/results/superglue_summary.json"

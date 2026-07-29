@@ -165,6 +165,82 @@ def test_objective_schedule_config_replaces_causal_per_masked() -> None:
         raise AssertionError("Expected an empty objective schedule to be rejected.")
 
 
+def test_train_hybrid_lm_saves_word_milestone_checkpoints(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    saved_names = []
+
+    def fake_save_checkpoint(*_args, **kwargs) -> None:
+        saved_names.append(kwargs["name"])
+
+    monkeypatch.setattr(
+        hybrid_lm_loop,
+        "save_gpt_bert_checkpoint",
+        fake_save_checkpoint,
+    )
+
+    tokenizer = _Tokenizer()
+    model = _TinyGptBert()
+    optimizer, _info = build_optimizer(
+        model,
+        {
+            "optimizer": "lamb",
+            "learning_rate": 1e-3,
+            "betas": [0.9, 0.98],
+            "eps": 1e-8,
+            "weight_decay": 0.0,
+        },
+    )
+    batches = [
+        _batch(torch.tensor([[1, 4, 5, 2], [1, 6, 7, 2]])),
+        _batch(torch.tensor([[1, 5, 4, 2], [1, 7, 6, 2]])),
+    ]
+    train_loader = DataLoader(_BatchDataset(batches), batch_size=None)
+    accelerator = Accelerator(cpu=True)
+    model, optimizer, train_loader = accelerator.prepare(
+        model,
+        optimizer,
+        train_loader,
+    )
+
+    history = train_hybrid_lm(
+        model=model,
+        tokenizer=tokenizer,
+        train_loader=train_loader,
+        val_loader=None,
+        optimizer=optimizer,
+        scheduler=None,
+        accelerator=accelerator,
+        output_dir=tmp_path,
+        epochs=1,
+        total_update_steps=2,
+        hybrid_config={
+            "causal_steps": 1,
+            "masked_steps": 1,
+            "mask_start": 1.0,
+            "mask_end": 1.0,
+            "random_ratio": 0.0,
+            "keep_ratio": 0.0,
+            "z_loss": 0.0,
+        },
+        checkpoint_word_milestones=((1.0, "chck_1M"), (2.0, "chck_2M")),
+        words_per_token=0.125,
+        benchmark_eval_at_start=False,
+        log_every_steps=0,
+        eval_every_steps=0,
+        save_every_epochs=0,
+        save_final=False,
+    )
+
+    checkpoint_records = [
+        record for record in history if record["type"] == "checkpoint"
+    ]
+    assert saved_names == ["chck_1M", "chck_2M"]
+    assert [record["checkpoint_name"] for record in checkpoint_records] == saved_names
+    assert [record["words_seen"] for record in checkpoint_records] == [1.0, 2.0]
+
+
 def test_sequence_length_curriculum_matches_sid_boundaries() -> None:
     schedule = sequence_length_schedule_from_config(
         {
@@ -301,7 +377,7 @@ def test_set_gpt_bert_is_causal_updates_backbone() -> None:
     assert model.model.is_causal is True
 
 
-def test_train_hybrid_lm_smoke_logs_validation_and_saves(tmp_path: Path) -> None:
+def test_train_hybrid_lm_smoke_logs_final_validation_and_saves(tmp_path: Path) -> None:
     tokenizer = _Tokenizer()
     model = _TinyGptBert()
     optimizer, info = build_optimizer(
@@ -332,7 +408,11 @@ def test_train_hybrid_lm_smoke_logs_validation_and_saves(tmp_path: Path) -> None
 
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    for filename in ("configuration_gpt_bert.py", "modeling_gpt_bert.py", "config.json"):
+    for filename in (
+        "configuration_gpt_bert.py",
+        "modeling_gpt_bert.py",
+        "config.json",
+    ):
         (repo_dir / filename).write_text("{}", encoding="utf-8")
 
     history = train_hybrid_lm(
@@ -357,7 +437,8 @@ def test_train_hybrid_lm_smoke_logs_validation_and_saves(tmp_path: Path) -> None
         },
         model_repo=str(repo_dir),
         log_every_steps=1,
-        eval_every_steps=1,
+        eval_every_steps=0,
+        eval_at_end=True,
         eval_max_batches=1,
         save_every_epochs=1,
         save_final=True,
@@ -366,7 +447,10 @@ def test_train_hybrid_lm_smoke_logs_validation_and_saves(tmp_path: Path) -> None
         sequence_length_schedule=((0.5, 2), (1.0, 4)),
     )
 
-    assert any(record["type"] == "validation" for record in history)
+    validation_records = [record for record in history if record["type"] == "validation"]
+    assert len(validation_records) == 1
+    assert validation_records[0]["epoch"] == 1
+    assert validation_records[0]["at_end"] is True
     assert any("val_causal_loss" in record for record in history)
     assert any("val_mntp_loss" in record for record in history)
     train_records = [record for record in history if record["type"] == "train"]
@@ -378,6 +462,84 @@ def test_train_hybrid_lm_smoke_logs_validation_and_saves(tmp_path: Path) -> None
     assert (tmp_path / "checkpoint-epoch-0001" / "modeling_gpt_bert.py").exists()
     assert (tmp_path / "final" / "pytorch_model.bin").exists()
     assert (tmp_path / "model_tail_avg" / "pytorch_model.bin").exists()
+
+
+def test_train_hybrid_lm_can_mix_objectives_within_one_update(tmp_path: Path) -> None:
+    tokenizer = _Tokenizer()
+    model = _TinyGptBert()
+    optimizer, _info = build_optimizer(
+        model,
+        {
+            "optimizer": "lamb",
+            "learning_rate": 1e-3,
+            "betas": [0.9, 0.98],
+            "eps": 1e-8,
+            "weight_decay": 0.0,
+        },
+    )
+    train_loader = DataLoader(
+        _BatchDataset(
+            [
+                _batch(
+                    torch.tensor(
+                        [
+                            [1, 4, 5, 2],
+                            [1, 5, 6, 2],
+                            [1, 6, 7, 2],
+                            [1, 7, 8, 2],
+                        ]
+                    )
+                )
+            ]
+        ),
+        batch_size=None,
+    )
+    accelerator = Accelerator(cpu=True)
+    base_model = model
+    model, optimizer, train_loader = accelerator.prepare(
+        model,
+        optimizer,
+        train_loader,
+    )
+
+    history = train_hybrid_lm(
+        model=model,
+        tokenizer=tokenizer,
+        train_loader=train_loader,
+        val_loader=None,
+        optimizer=optimizer,
+        scheduler=None,
+        accelerator=accelerator,
+        output_dir=tmp_path,
+        epochs=1,
+        total_update_steps=1,
+        hybrid_config={
+            "causal_steps": 1,
+            "masked_steps": 1,
+            "objective_granularity": "microbatch",
+            "objective_micro_batch_size": 2,
+            "objective_cycle_start": "masked",
+            "mask_start": 1.0,
+            "mask_end": 1.0,
+            "random_ratio": 0.0,
+            "keep_ratio": 0.0,
+            "z_loss": 0.0,
+        },
+        benchmark_eval_at_start=False,
+        log_every_steps=1,
+        eval_every_steps=0,
+        save_every_epochs=0,
+        save_final=False,
+    )
+
+    train_record = next(record for record in history if record["type"] == "train")
+    assert [call["is_causal"] for call in base_model.forward_calls] == [False, True]
+    assert train_record["global_micro_step"] == 2
+    assert train_record["masked_microsteps"] == 1
+    assert train_record["causal_microsteps"] == 1
+    assert train_record["objective_granularity"] == "microbatch"
+    assert "train_causal_loss" in train_record
+    assert "train_mntp_loss" in train_record
 
 
 def test_train_hybrid_lm_trains_nextlat_only_on_causal_steps(
@@ -424,7 +586,11 @@ def test_train_hybrid_lm_trains_nextlat_only_on_causal_steps(
     )
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    for filename in ("configuration_gpt_bert.py", "modeling_gpt_bert.py", "config.json"):
+    for filename in (
+        "configuration_gpt_bert.py",
+        "modeling_gpt_bert.py",
+        "config.json",
+    ):
         (repo_dir / filename).write_text("{}", encoding="utf-8")
 
     history = train_hybrid_lm(
@@ -779,9 +945,30 @@ def test_disabled_benchmarks_do_not_require_words_per_token(tmp_path: Path) -> N
     assert not any("words_seen" in record for record in history)
 
 
-def test_train_hybrid_lm_runs_mntp_benchmarks_on_word_interval(
+@pytest.mark.parametrize(
+    (
+        "benchmark_eval_mode",
+        "benchmark_eval_at_start",
+        "every_words",
+        "tail_average_fraction",
+        "at_end",
+        "checkpoint_name",
+    ),
+    [
+        ("scheduled", False, 10, 0.0, False, None),
+        ("final_only", True, 1, 0.0, True, "final"),
+        ("final_only", True, 1, 1.0, True, "model_tail_avg"),
+    ],
+)
+def test_train_hybrid_lm_runs_mntp_benchmarks_on_schedule_or_final_only(
     tmp_path: Path,
     monkeypatch,
+    benchmark_eval_mode: str,
+    benchmark_eval_at_start: bool,
+    every_words: float,
+    tail_average_fraction: float,
+    at_end: bool,
+    checkpoint_name: str | None,
 ) -> None:
     calls = []
     plot_calls = []
@@ -874,6 +1061,10 @@ def test_train_hybrid_lm_runs_mntp_benchmarks_on_word_interval(
         train_loader,
         val_loader,
     )
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    for filename in ("configuration_gpt_bert.py", "modeling_gpt_bert.py", "config.json"):
+        (repo_dir / filename).write_text("{}", encoding="utf-8")
 
     history = train_hybrid_lm(
         model=model,
@@ -886,6 +1077,7 @@ def test_train_hybrid_lm_runs_mntp_benchmarks_on_word_interval(
         output_dir=tmp_path,
         epochs=1,
         total_update_steps=2,
+        model_repo=str(repo_dir),
         hybrid_config={
             "causal_steps": 1,
             "masked_steps": 1,
@@ -895,9 +1087,12 @@ def test_train_hybrid_lm_runs_mntp_benchmarks_on_word_interval(
             "keep_ratio": 0.0,
             "z_loss": 0.0,
         },
-        benchmark_eval_at_start=False,
+        benchmark_eval_at_start=benchmark_eval_at_start,
+        benchmark_eval_mode=benchmark_eval_mode,
+        tail_average_fraction=tail_average_fraction,
+        tail_average_every_steps=1,
         mntp_likelihood_items={"blimp": [object()]},
-        mntp_likelihood_every_words=10,
+        mntp_likelihood_every_words=every_words,
         mntp_likelihood_score_reductions=("sum",),
         mntp_likelihood_plot=True,
         mntp_likelihood_run_name="toy_run",
@@ -920,6 +1115,12 @@ def test_train_hybrid_lm_runs_mntp_benchmarks_on_word_interval(
     assert records[0]["score_reduction"] == "sum"
     assert records[0]["score"] == 1.0
     assert records[0]["words_seen"] == 16.0
+    assert bool(records[0].get("at_end", False)) is at_end
+    assert records[0]["step"] == 2
+    if at_end:
+        assert records[0]["checkpoint_name"] == checkpoint_name
+    if checkpoint_name == "model_tail_avg":
+        assert (tmp_path / checkpoint_name / "pytorch_model.bin").exists()
     assert (tmp_path / "benchmarks" / "mntp_likelihood" / "likelihood_summary.csv").exists()
     assert (tmp_path / "benchmarks" / "mntp_likelihood" / "likelihood_items.jsonl").exists()
     assert (

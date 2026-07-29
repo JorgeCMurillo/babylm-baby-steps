@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from babysteps.cli import build_token_shards as token_shard_builder
 from babysteps.cli import train_causal_lm as train_script
 from babysteps.cli import train_hybrid_lm as hybrid_train_script
@@ -276,6 +278,92 @@ def test_gpt_bert_mixed_train_config_uses_even_hybrid_schedule(monkeypatch) -> N
     assert (
         config["tokenizer"]["name"]
         == "/cache/tokenizers/gpt_bert_baseline_mixed"
+    )
+
+
+def test_adamuon_semantics_pilot_config_is_a_fixed_2000_step_recipe(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("BABYSTEPS_CACHE_DIR", "/cache")
+    monkeypatch.setenv("BABYSTEPS_RUNS_DIR", "/runs")
+
+    config = train_script.load_yaml_config(
+        ROOT
+        / "configs"
+        / "train"
+        / "prototypes"
+        / "gpt_bert_mixed_adamuon_semantics_pilot_seed42.yaml"
+    )
+
+    assert config["model"]["repo"].endswith("gpt-bert-mixed")
+    assert config["data"]["packing_mode"] == "continuous"
+    assert config["data"]["max_train_blocks"] == 200
+    assert config["training"]["epochs"] == 10
+    assert config["training"]["optimizer"] == "adamuon"
+    assert config["training"]["muon_lr"] == 0.02
+    assert config["training"]["learning_rate"] == 0.006
+    assert config["hybrid"]["objective_granularity"] == "update"
+    assert config["hybrid"]["objective_micro_batch_size"] == 8
+    assert config["checkpointing"]["tail_average"]["fraction"] == 0.20
+
+
+def test_sid_style_strict_small_submission_config_has_official_milestones(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("BABYSTEPS_CACHE_DIR", "/cache")
+    monkeypatch.setenv("BABYSTEPS_RUNS_DIR", "/runs")
+
+    config = hybrid_train_script.load_yaml_config(
+        ROOT
+        / "configs"
+        / "train"
+        / "gpt_bert_mixed_sid_style_adamuon_babylm2026_strict_small_submission_seed42.yaml"
+    )
+
+    expected_millions = [*range(1, 11), *range(20, 101, 10)]
+    checkpoint_config = config["checkpointing"]
+
+    assert config["run"]["seed"] == 42
+    assert config["run"]["append_timestamp"] is False
+    assert config["data"]["packing_mode"] == "sid_wrapped"
+    assert config["data"]["max_train_blocks"] is None
+    assert config["hybrid"]["objective_granularity"] == "microbatch"
+    assert config["hybrid"]["objective_cycle_start"] == "masked"
+    assert config["training"]["epochs"] == 10
+    assert config["progress"]["words_per_token"] == pytest.approx(
+        100_000_000 / 159_088_640
+    )
+    assert checkpoint_config["save_every_epochs"] == 0
+    assert checkpoint_config["word_milestones_millions"] == expected_millions
+    assert checkpoint_config["save_final"] is False
+    assert checkpoint_config["tail_average"] == {
+        "enabled": True,
+        "fraction": 0.20,
+        "every_steps": 10,
+        "name": "final",
+    }
+    assert [
+        checkpoint_name
+        for _, checkpoint_name in hybrid_train_script.read_checkpoint_word_milestones(
+            checkpoint_config
+        )
+    ] == [f"chck_{millions}M" for millions in expected_millions]
+
+
+def test_sid_token_shard_config_uses_eos_only_documents(monkeypatch) -> None:
+    monkeypatch.setenv("BABYSTEPS_CACHE_DIR", "/cache")
+
+    config = token_shard_builder.load_yaml_config(
+        ROOT
+        / "configs"
+        / "tokenization"
+        / "prototypes"
+        / "babylm2026_strict_small_gpt_bert_mixed_sid_eos_only_shards.yaml"
+    )
+
+    assert config["shards"]["document_format"] == "eos_only"
+    assert config["shards"]["output_dir"].endswith(
+        "babylm2026_strict_small_gpt_bert_mixed_sid_eos_only"
     )
 
 

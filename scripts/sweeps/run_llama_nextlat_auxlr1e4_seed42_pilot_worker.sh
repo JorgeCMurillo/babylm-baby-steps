@@ -4,7 +4,7 @@ set -euo pipefail
 # One role in the seed-42 auxiliary-LR/NextLat SuperGLUE pilot.
 #
 # gpu3: train the h2 NextLat checkpoint, then fine-tune it at 1e-5.
-# gpu4: fine-tune the existing baseline at 1e-5, wait for the new checkpoint,
+# eval: fine-tune the existing baseline at 1e-5, wait for the new checkpoint,
 #       then fine-tune the new NextLat checkpoint at 3e-5.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +21,7 @@ EVAL_SCRIPT="scripts/eval/eval_superglue_llama_nextlat_gpu3.sh"
 GPU_POLL_SECONDS="${BABYSTEPS_GPU_POLL_SECONDS:-60}"
 CHECKPOINT_POLL_SECONDS="${BABYSTEPS_CHECKPOINT_POLL_SECONDS:-60}"
 DRY_RUN="${BABYSTEPS_DRY_RUN:-0}"
+ALLOW_BUSY_GPU="${BABYSTEPS_ALLOW_BUSY_GPU:-0}"
 
 BASELINE_CHECKPOINT="${BABYSTEPS_BASELINE_CHECKPOINT:-/home/jorge/babylm-baby-steps-runs/training/llama_12l896_bpe16384_strict_muon_auxlr0p0001_seed42/20260711_081550/final}"
 NEXTLAT_NAME="llama_12l896_babylm100m_nextlat_paperfixed_h2_auxlr1e4_dynlr4em4_kl0p1_seed42_pilot"
@@ -34,14 +35,14 @@ case "$ROLE" in
       exit 2
     fi
     ;;
-  gpu4)
-    if [[ "$GPU" != "4" ]]; then
-      echo "The gpu4 role must use physical GPU 4; got GPU=${GPU:-unset}." >&2
+  eval)
+    if [[ ! "$GPU" =~ ^[0-9]+$ ]]; then
+      echo "The eval role requires a physical GPU index; got GPU=${GPU:-unset}." >&2
       exit 2
     fi
     ;;
   *)
-    echo "Usage: BABYSTEPS_GPU=3 $0 gpu3 | BABYSTEPS_GPU=4 $0 gpu4" >&2
+    echo "Usage: BABYSTEPS_GPU=3 $0 gpu3 | BABYSTEPS_GPU=N $0 eval" >&2
     exit 2
     ;;
 esac
@@ -86,6 +87,10 @@ gpu_compute_pids() {
 
 wait_for_gpu_idle() {
   local output
+  if [[ "$ALLOW_BUSY_GPU" == "1" ]]; then
+    echo "GPU ${GPU} sharing explicitly enabled; skipping the busy-process wait."
+    return 0
+  fi
   while true; do
     if ! output="$(gpu_compute_pids)"; then
       echo "Could not query GPU ${GPU}; refusing to assume it is idle." >&2

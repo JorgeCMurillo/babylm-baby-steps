@@ -16,6 +16,7 @@ RUNS_DIR="${BABYSTEPS_RUNS_DIR:-$HOME/babylm-baby-steps-runs}"
 CAMPAIGN_ROOT="${BABYSTEPS_CAMPAIGN_ROOT:-${RUNS_DIR}/experiments/adamuon_linguistic_repair_1pct_curriculum_superglue}"
 OUTPUT_ROOT="${BABYSTEPS_FINAL_BENCHMARK_ROOT:-${CAMPAIGN_ROOT}/final_epoch10_benchmarks}"
 POLL_SECONDS="${BABYSTEPS_GPU_POLL_SECONDS:-60}"
+SKIP_GPU_IDLE_WAIT="${BABYSTEPS_SKIP_GPU_IDLE_WAIT:-0}"
 if [[ "$#" -gt 0 ]]; then
   SEEDS=("$@")
 else
@@ -28,6 +29,10 @@ if [[ "$GPU" != "0" ]]; then
 fi
 if [[ ! "$POLL_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
   echo "BABYSTEPS_GPU_POLL_SECONDS must be a positive integer." >&2
+  exit 2
+fi
+if [[ "$SKIP_GPU_IDLE_WAIT" != "0" && "$SKIP_GPU_IDLE_WAIT" != "1" ]]; then
+  echo "BABYSTEPS_SKIP_GPU_IDLE_WAIT must be 0 or 1." >&2
   exit 2
 fi
 for seed in "${SEEDS[@]}"; do
@@ -157,7 +162,11 @@ echo "  GPU: ${GPU}"
 echo "  seeds: ${SEEDS[*]}"
 echo "  output: ${OUTPUT_ROOT}"
 wait_for_campaign
-wait_for_gpu_idle
+if [[ "$SKIP_GPU_IDLE_WAIT" == "1" ]]; then
+  echo "Skipping GPU-idle wait by explicit request."
+else
+  wait_for_gpu_idle
+fi
 for seed in "${SEEDS[@]}"; do
   run_seed "$seed"
 done
