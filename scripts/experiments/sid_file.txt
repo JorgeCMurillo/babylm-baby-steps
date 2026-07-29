@@ -1,0 +1,1369 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+Reproduce the BabyLM GPT-BERT "causal-focus" strict-small baseline in a single file.
+
+Target model:
+    BabyLM-community/babylm-baseline-10m-gpt-bert-causal-focus  (31M params)
+
+What this does
+--------------
+- Pulls the *exact* architecture (configuration_gpt_bert.py / modeling_gpt_bert.py)
+  and tokenizer from the baseline repo, builds a fresh randomly-initialised model,
+  trains it on the BabyLM 10M strict-small text, and saves a complete
+  trust_remote_code HF checkpoint you can drop straight into the eval pipeline.
+- Implements the documented training recipe: hybrid MNTP+CLM objective at a
+  15:1 causal:masked ratio, mask-ratio schedule 0.30 -> 0.15, sequence-length
+  curriculum 128 -> 256 -> 512 (constant ~16,384 tokens/step), LAMB, warmup+cosine
+  LR, gradient clipping 2.0, and a z-loss of 1e-4.
+- Runs on 1 or 2 GPUs via torchrun (plain `python` also works = single GPU).
+
+What is faithful vs. reconstructed
+----------------------------------
+EXACT (taken from the published repo/model): architecture, config, tokenizer,
+and every hyperparameter in the model card.
+RECONSTRUCTED (the repo's training loop / dataset.py is not embedded here, so these
+follow the paper + model card and are clearly isolated for tweaking):
+  * the MNTP "shift one right" label construction          -> make_masked_batch()
+  * how the 15:1 causal:masked split is scheduled          -> objective_for()
+  * the LAMB implementation                                -> Lamb
+  * the warmup/cosine LR shape (card lists warmup 1.6% +    -> lr_scale()
+    cooldown 1.6%; here it's warmup -> cosine-to-zero)
+  * exact sequence packing / document boundaries           -> build_token_stream()/pack
+These are second-order vs. the architecture+objective, but if you need bit-exact
+score matching, diff them against ltgoslo/gpt-bert -> pretraining/{dataset,train}.py.
+
+Requirements
+------------
+    pip install "torch>=2.1" "transformers>=4.40" "huggingface_hub>=0.23" numpy
+
+Data
+----
+Point --train_dir / --dev_dir at the BabyLM strict-small text files (one *segment*
+per line is assumed; documents are concatenated with a separator token). All files
+in each directory are read.
+
+Run (single GPU)
+----------------
+    python gpt_bert_pretrain.py --train_dir /path/train_10M --dev_dir /path/dev
+
+Run (2 GPUs)
+------------
+    torchrun --standalone --nproc_per_node=2 gpt_bert_pretrain.py \
+        --train_dir /path/train_10M --dev_dir /path/dev --micro_batch 16
+
+Output: ./gpt-bert-causal-focus-repro  (load with trust_remote_code=True)
+"""
+
+import os
+import sys
+import glob
+import json
+import math
+import time
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Iterable
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+
+# --------------------------------------------------------------------------------------
+# Distributed helpers
+# --------------------------------------------------------------------------------------
+def setup_distributed():
+    """Initialise DDP from torchrun env vars; fall back to single-process."""
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ and int(os.environ["WORLD_SIZE"]) > 1:
+        dist.init_process_group(backend="nccl")
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    else:
+        rank, world_size, local_rank = 0, 1, 0
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+    else:
+        device = torch.device("cpu")
+    return rank, world_size, local_rank, device
+
+
+def is_dist():
+    return dist.is_available() and dist.is_initialized()
+
+
+def barrier():
+    if is_dist():
+        dist.barrier()
+
+
+def log(rank, *a):
+    if rank == 0:
+        print(*a, flush=True)
+
+
+# --------------------------------------------------------------------------------------
+# Data: tokenize -> 1D token stream -> packed [N, L] sequences (no padding)
+# --------------------------------------------------------------------------------------
+def _iter_raw_segments(fp, jsonl_text_key="text"):
+    """Yield text segments from one file.
+
+    - Plain text files: each non-empty line is a segment (original behaviour).
+    - .jsonl / .json files (one JSON object per line, e.g. the HF
+      ltg/babylm-2024-baby-cosmo-fine-100m dumps): each line is parsed and its
+      `text` field is yielded as ONE segment, so the [SEP] inserted downstream
+      in build_token_stream() marks a *document* boundary rather than splitting
+      documents at their internal newlines.
+    """
+    is_jsonl = fp.lower().endswith((".jsonl", ".json", ".ndjson"))
+    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if is_jsonl:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # skip malformed lines
+                text = obj.get(jsonl_text_key, "") if isinstance(obj, dict) else ""
+                text = text.strip() if isinstance(text, str) else ""
+                if text:
+                    yield text
+            else:
+                yield line
+
+
+def read_segments(directory, max_words=None):
+    """Read every file in `directory` (or a single file if a file path is given),
+    yield segments. Plain-text files contribute one segment per line; .jsonl
+    files contribute one segment per JSON record's "text" field.
+    Optionally cap total words."""
+    if os.path.isfile(directory):
+        files = [directory]
+    else:
+        files = sorted(p for p in glob.glob(os.path.join(directory, "*")) if os.path.isfile(p))
+    if not files:
+        raise FileNotFoundError(f"No files found in {directory}")
+    segments, n_words = [], 0
+    for fp in files:
+        for seg in _iter_raw_segments(fp):
+            if max_words is not None:
+                w = seg.split()
+                if n_words + len(w) > max_words:
+                    segments.append(" ".join(w[: max_words - n_words]))
+                    n_words = max_words
+                    return segments, files
+                n_words += len(w)
+            segments.append(seg)
+    return segments, files
+
+
+def build_token_stream(directory, tokenizer, sep_id, cache_path, rank, retokenize=False, max_words=None):
+    """Tokenize all segments and concatenate into one int32 stream, separated by sep_id."""
+    if (cache_path is not None) and os.path.exists(cache_path) and not retokenize:
+        log(rank, f"  loading cached tokens: {cache_path}")
+        return np.load(cache_path)
+
+    segments, files = read_segments(directory, max_words=max_words)
+    log(rank, f"  {len(files)} files, {len(segments)} segments from {directory}")
+
+    ids_chunks = []
+    BATCH = 4096
+    for i in range(0, len(segments), BATCH):
+        enc = tokenizer(segments[i : i + BATCH], add_special_tokens=False)["input_ids"]
+        for seq in enc:
+            ids_chunks.append(np.asarray(seq, dtype=np.int32))
+            ids_chunks.append(np.asarray([sep_id], dtype=np.int32))  # document boundary
+    stream = np.concatenate(ids_chunks) if ids_chunks else np.zeros((0,), dtype=np.int32)
+    log(rank, f"  -> {stream.size:,} tokens")
+    if cache_path is not None and rank == 0:
+        np.save(cache_path, stream)
+    return stream
+
+
+def pack(stream_1d, L, cls_id, sep_id, device):
+    """Pack a token stream into full [N, L] sequences wrapped as [CLS] ...content... [SEP]."""
+    content = L - 2
+    n = stream_1d.size // content
+    if n == 0:
+        raise ValueError(f"Not enough tokens to form a single length-{L} sequence.")
+    body = torch.from_numpy(stream_1d[: n * content].astype(np.int64)).view(n, content)
+    cls_col = torch.full((n, 1), cls_id, dtype=torch.long)
+    sep_col = torch.full((n, 1), sep_id, dtype=torch.long)
+    seqs = torch.cat([cls_col, body, sep_col], dim=1).contiguous()  # [n, L]
+    return seqs  # lives on CPU; we move micro-batches to GPU on demand
+
+
+class SeqBatcher:
+    """Infinite, reshuffled micro-batch iterator with disjoint shards per rank."""
+
+    def __init__(self, seqs, micro_batch, rank, world_size, seed):
+        self.seqs = seqs
+        self.M = micro_batch
+        self.rank = rank
+        self.W = world_size
+        self.seed = seed
+        self.epoch = 0
+        self._order = None
+        self._pos = 0
+        self._reshuffle()
+
+    def _reshuffle(self):
+        g = torch.Generator().manual_seed(self.seed + self.epoch)
+        self._order = torch.randperm(self.seqs.size(0), generator=g)
+        self._pos = 0
+        self.epoch += 1
+
+    def next_micro(self):
+        block = self.M * self.W
+        if self._pos + block > self._order.size(0):
+            self._reshuffle()
+        idx = self._order[self._pos + self.rank * self.M : self._pos + self.rank * self.M + self.M]
+        self._pos += block
+        return self.seqs[idx]  # [M, L] on CPU
+
+
+# --------------------------------------------------------------------------------------
+# Objective construction
+# --------------------------------------------------------------------------------------
+def make_causal_batch(input_ids):
+    """Standard next-token labels. All positions are real tokens (no padding)."""
+    labels = torch.full_like(input_ids, -100)
+    labels[:, :-1] = input_ids[:, 1:]
+    return input_ids, labels
+
+
+def make_masked_batch(input_ids, special_mask, mask_ratio, vocab_size, mask_id,
+                      p_random, p_keep, gen):
+    """
+    MNTP (masked next-token prediction): corrupt a token at position k+1, and place
+    its target at output position k -> output[k] always predicts token[k+1], unifying
+    the masked and causal heads (Charpentier & Samuel, 2024).
+    """
+    B, T = input_ids.shape
+    orig = input_ids
+    eligible = ~special_mask  # don't pick [CLS]/[SEP] as targets
+    selected = torch.bernoulli(torch.full((B, T), mask_ratio, device=orig.device), generator=gen).bool()
+    selected = selected & eligible
+
+    corrupted = orig.clone()
+    r = torch.rand((B, T), device=orig.device, generator=gen)
+    do_mask = selected & (r < (1.0 - p_random - p_keep))
+    do_rand = selected & (r >= (1.0 - p_random - p_keep)) & (r < (1.0 - p_keep))
+    # remaining selected positions are "keep" (left unchanged)
+    corrupted[do_mask] = mask_id
+    n_rand = int(do_rand.sum().item())
+    if n_rand > 0:
+        rand_tok = torch.randint(0, vocab_size, (n_rand,), device=orig.device, generator=gen)
+        corrupted[do_rand] = rand_tok
+
+    labels = torch.full((B, T), -100, dtype=torch.long, device=orig.device)
+    labels[:, :-1] = torch.where(selected[:, 1:], orig[:, 1:],
+                                 torch.full_like(orig[:, 1:], -100))
+    return corrupted, labels
+
+
+def objective_for(global_micro_step, causal_per_masked, masked_per_causal=0):
+    """Deterministic objective schedule shared across ranks.
+    masked_per_causal>0 -> masked-focus (1 causal per masked_per_causal+1)."""
+    if masked_per_causal > 0:
+        period = masked_per_causal + 1
+        return "causal" if (global_micro_step % period == 0) else "masked"
+    period = causal_per_masked + 1
+    return "masked" if (global_micro_step % period == 0) else "causal"
+
+
+# --------------------------------------------------------------------------------------
+# LR schedule (warmup -> cosine to zero). Card lists warmup 1.6% + cooldown 1.6%;
+# the cosine tail here serves as the cooldown. Edit freely for an exact match.
+# --------------------------------------------------------------------------------------
+def lr_scale(step, total_steps, warmup_frac):
+    warmup = max(1, int(round(warmup_frac * total_steps)))
+    if step < warmup:
+        return step / warmup
+    progress = (step - warmup) / max(1, (total_steps - warmup))
+    return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+
+# --------------------------------------------------------------------------------------
+# LAMB optimizer (You et al., 2019). Standard formulation with bias correction.
+# --------------------------------------------------------------------------------------
+class Lamb(torch.optim.Optimizer):
+    def __init__(self, params, lr=7e-3, betas=(0.9, 0.98), eps=1e-8, weight_decay=0.0):
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            b1, b2 = group["betas"]
+            eps, wd, lr = group["eps"], group["weight_decay"], group["lr"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                st = self.state[p]
+                if len(st) == 0:
+                    st["step"] = 0
+                    st["m"] = torch.zeros_like(p)
+                    st["v"] = torch.zeros_like(p)
+                m, v = st["m"], st["v"]
+                st["step"] += 1
+                t = st["step"]
+                m.mul_(b1).add_(g, alpha=1 - b1)
+                v.mul_(b2).addcmul_(g, g, value=1 - b2)
+                m_hat = m / (1 - b1 ** t)
+                v_hat = v / (1 - b2 ** t)
+                update = m_hat / (v_hat.sqrt() + eps)
+                if wd != 0:
+                    update = update.add(p, alpha=wd)
+                w_norm = p.norm()
+                u_norm = update.norm()
+                if w_norm > 0 and u_norm > 0:
+                    trust = w_norm / u_norm
+                else:
+                    trust = torch.ones((), device=p.device)
+                p.add_(update, alpha=-lr * float(trust))
+        return loss
+
+
+# ======================================================================================
+# Muon optimizer with Polar Express orthogonalization  (EXPERIMENTAL, opt-in)
+# --------------------------------------------------------------------------------------
+# Selected with --optimizer muon (default stays 'lamb', so nothing changes otherwise).
+#
+# Muon is applied only to the hidden matrix weights (the 2D transformer projections).
+# Embeddings, the LM head, normalization gains, and biases are handled by an auxiliary
+# AdamW path inside the same optimizer object. This block is a self-contained copy of the
+# reference MuonWithAuxAdamPE implementation (the one validated on GPT-2), embedded here
+# so the script stays single-file.
+#
+# Notes for this GPT-BERT setup:
+#   * Eligibility is by tensor rank + name: any 2D weight that is NOT an embedding/head
+#     goes to Muon; everything else goes to the aux AdamW groups. The name filter catches
+#     this model's tied input/output weights (model.embedding.word_embedding.weight and
+#     lm_head.nonlinearity.*.weight) so they are *not* orthogonalized -- which is what you
+#     want for a tied-embedding model.
+#   * QKV splitting only triggers on GPT-2-style 'attn.c_attn.weight' names; for other
+#     attention layouts it is a no-op (qkv_split_tensors == 0), which is fine.
+#   * Under DDP, gradients are all-reduced (averaged) before .step(), so every rank runs
+#     the same orthogonalization on identical grads and the weights stay in sync. The NS
+#     iteration is computed redundantly per rank (correct, just not sharded for speed).
+# ======================================================================================
+POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
+    (8.2051, -22.9019, 16.4607),
+    (4.0664, -2.8612, 0.5184),
+    (3.9096, -2.8234, 0.5250),
+    (3.2856, -2.4153, 0.4853),
+    (2.2779, -1.6198, 0.3985),
+    (1.8726, -1.2307, 0.3585),
+    (1.8564, -1.2132, 0.3568),
+    (1.8750, -1.2500, 0.3750),
+)
+
+
+@dataclass(frozen=True)
+class MuonParameterGroups:
+    """Optimizer groups plus small counts useful for logging/debugging."""
+
+    param_groups: list
+    muon_tensors: int
+    aux_tensors: int
+    qkv_split_tensors: int
+    qkv_split_dims: dict
+
+
+def _is_embedding_or_head(name: str) -> bool:
+    parts = set(name.split("."))
+    if {"wte", "wpe", "lm_head", "embed_tokens", "embed_in", "embed_out"} & parts:
+        return True
+    lowered = name.lower()
+    return "embedding" in lowered or ("embed" in lowered and "mlp" not in lowered)
+
+
+def _is_muon_eligible(name: str, param: torch.nn.Parameter) -> bool:
+    if param.ndim < 2:
+        return False
+    if _is_embedding_or_head(name):
+        return False
+    return True
+
+
+def _maybe_gpt2_qkv_split(name: str, param: torch.nn.Parameter):
+    if not name.endswith("attn.c_attn.weight"):
+        return None
+    if param.ndim != 2:
+        return None
+    if param.shape[-1] % 3 == 0:
+        width = int(param.shape[-1] // 3)
+        return -1, (width, width, width)
+    if param.shape[0] % 3 == 0:
+        width = int(param.shape[0] // 3)
+        return 0, (width, width, width)
+    return None
+
+
+def build_muon_pe_param_groups(
+    model: torch.nn.Module,
+    *,
+    aux_lr: float,
+    aux_weight_decay: float,
+    aux_betas: tuple,
+    aux_eps: float,
+    muon_lr: float,
+    muon_weight_decay: float,
+    muon_momentum: float,
+    muon_ns_steps: int,
+    muon_nesterov: bool,
+    split_qkv: bool = True,
+) -> MuonParameterGroups:
+    """Build Muon and auxiliary AdamW parameter groups from model names."""
+    muon_params = []
+    aux_decay_params = []
+    aux_nodecay_params = []
+    qkv_split_dims: dict = {}
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if _is_muon_eligible(name, param):
+            muon_params.append(param)
+            if split_qkv:
+                split = _maybe_gpt2_qkv_split(name, param)
+                if split is not None:
+                    qkv_split_dims[id(param)] = split
+        elif param.ndim >= 2:
+            aux_decay_params.append(param)
+        else:
+            aux_nodecay_params.append(param)
+
+    param_groups: list = []
+    if muon_params:
+        param_groups.append(
+            {
+                "params": muon_params,
+                "use_muon": True,
+                "lr": float(muon_lr),
+                "base_lr": float(muon_lr),
+                "momentum": float(muon_momentum),
+                "weight_decay": float(muon_weight_decay),
+                "ns_steps": int(muon_ns_steps),
+                "nesterov": bool(muon_nesterov),
+            }
+        )
+    if aux_decay_params:
+        param_groups.append(
+            {
+                "params": aux_decay_params,
+                "use_muon": False,
+                "lr": float(aux_lr),
+                "base_lr": float(aux_lr),
+                "betas": aux_betas,
+                "eps": float(aux_eps),
+                "weight_decay": float(aux_weight_decay),
+            }
+        )
+    if aux_nodecay_params:
+        param_groups.append(
+            {
+                "params": aux_nodecay_params,
+                "use_muon": False,
+                "lr": float(aux_lr),
+                "base_lr": float(aux_lr),
+                "betas": aux_betas,
+                "eps": float(aux_eps),
+                "weight_decay": 0.0,
+            }
+        )
+
+    return MuonParameterGroups(
+        param_groups=param_groups,
+        muon_tensors=len(muon_params),
+        aux_tensors=len(aux_decay_params) + len(aux_nodecay_params),
+        qkv_split_tensors=len(qkv_split_dims),
+        qkv_split_dims=qkv_split_dims,
+    )
+
+
+def _iter_polar_coeffs(steps: int) -> Iterable:
+    if steps <= 0:
+        return
+    for idx in range(steps):
+        yield POLAR_EXPRESS_COEFFS[min(idx, len(POLAR_EXPRESS_COEFFS) - 1)]
+
+
+def polar_express_orthogonalize(x: torch.Tensor, *, steps: int, eps: float = 1e-7) -> torch.Tensor:
+    """Approximate the orthogonalized update used by Muon."""
+    if x.ndim < 2:
+        raise ValueError("Muon/Polar Express requires a tensor with ndim >= 2.")
+
+    original_shape = x.shape
+    if x.ndim > 2:
+        x = x.reshape(x.shape[0], -1)
+
+    transposed = x.size(-2) > x.size(-1)
+    work = x.mT if transposed else x
+
+    out_dtype = x.dtype
+    work = work.to(torch.bfloat16)
+    work = work / work.norm(dim=(-2, -1), keepdim=True).clamp_min(eps)
+
+    for a, b, c in _iter_polar_coeffs(int(steps)):
+        gram = work @ work.mT
+        update = b * gram + c * (gram @ gram)
+        work = a * work + update @ work
+
+    if transposed:
+        work = work.mT
+    return work.to(out_dtype).reshape(original_shape)
+
+
+def _polar_express_orthogonalize_batched(x: torch.Tensor, *, steps: int, eps: float = 1e-7) -> torch.Tensor:
+    """Batched Polar Express for a stack of same-shaped matrices."""
+    if x.ndim != 3:
+        raise ValueError("Batched Muon/Polar Express requires a 3D tensor.")
+
+    transposed = x.size(-2) > x.size(-1)
+    work = x.mT if transposed else x
+
+    out_dtype = x.dtype
+    work = work.to(torch.bfloat16)
+    work = work / work.norm(dim=(-2, -1), keepdim=True).clamp_min(eps)
+
+    for a, b, c in _iter_polar_coeffs(int(steps)):
+        gram = work @ work.mT
+        update = b * gram + c * (gram @ gram)
+        work = a * work + update @ work
+
+    if transposed:
+        work = work.mT
+    return work.to(out_dtype)
+
+
+def _aspect_ratio_scale(x: torch.Tensor) -> float:
+    rows = int(x.size(-2))
+    cols = int(x.size(-1))
+    return max(1.0, rows / max(cols, 1)) ** 0.5
+
+
+def muon_update(
+    grad: torch.Tensor,
+    momentum: torch.Tensor,
+    *,
+    beta: float,
+    ns_steps: int,
+    nesterov: bool,
+    qkv_split=None,
+) -> torch.Tensor:
+    """Compute one Muon update tensor from a gradient and momentum buffer."""
+    momentum.lerp_(grad, 1.0 - float(beta))
+    update = torch.lerp(grad, momentum, float(beta)) if nesterov else momentum
+
+    if qkv_split is not None:
+        dim, split_sizes = qkv_split
+        pieces = []
+        for piece in torch.split(update, split_sizes, dim=dim):
+            orth = polar_express_orthogonalize(piece, steps=ns_steps)
+            pieces.append(orth * _aspect_ratio_scale(piece))
+        return torch.cat(pieces, dim=dim)
+
+    orth = polar_express_orthogonalize(update, steps=ns_steps)
+    return orth * _aspect_ratio_scale(update)
+
+
+def _same_shape_batch_key(param: torch.nn.Parameter, grad: torch.Tensor):
+    return param.device, param.dtype, grad.dtype, tuple(param.shape)
+
+
+def _apply_second_moment_variant(update, state, *, variant, beta2, eps):
+    """EXPERIMENTAL post-orthogonalization second-moment rescaling (opt-in).
+
+    variant='normuon': per-output-neuron (row-wise) second moment, in the spirit of
+        NorMuon (Li et al., 2025, arXiv:2510.05491) -- balances per-neuron update norms
+        after orthogonalization.
+    variant='adamuon': element-wise second moment applied to the orthogonalized update,
+        in the spirit of AdaMuon (Si et al., 2025, arXiv:2507.11005).
+
+    Both variants here rescale the normalized update back to the Frobenius norm of the
+    incoming Muon update. This "norm-preserving" choice deliberately keeps the overall
+    step magnitude identical to plain Muon, so --muon_lr means the same thing for all
+    three and the sweep grids stay comparable. (The papers' exact global scalings differ
+    slightly; if a variant looks promising, sweep --muon_lr +/-2x around the Muon peak.)
+
+    `update` arrives already orthogonalized and aspect-scaled, shaped like the param.
+    State tensors are kept in fp32 on the param's device.
+    """
+    step = int(state.get("variant_step", 0)) + 1
+    state["variant_step"] = step
+    u32 = update.float()
+    if variant == "normuon":
+        # one second-moment scalar per output neuron (row = dim 0)
+        row_ms = u32.pow(2).mean(dim=tuple(range(1, u32.ndim))) if u32.ndim > 1 \
+            else u32.pow(2)
+        v = state.get("variant_v")
+        if v is None:
+            v = torch.zeros_like(row_ms)
+            state["variant_v"] = v
+        v.mul_(beta2).add_(row_ms, alpha=1.0 - beta2)
+        vhat = v / (1.0 - beta2 ** step)
+        denom = vhat.sqrt() + eps
+        shape = [-1] + [1] * (u32.ndim - 1)
+        un = u32 / denom.view(*shape)
+    elif variant == "adamuon":
+        v = state.get("variant_v")
+        if v is None:
+            v = torch.zeros_like(u32)
+            state["variant_v"] = v
+        v.mul_(beta2).addcmul_(u32, u32, value=1.0 - beta2)
+        vhat = v / (1.0 - beta2 ** step)
+        un = u32 / (vhat.sqrt() + eps)
+    else:
+        return update
+    ref = u32.norm()
+    cur = un.norm().clamp_min(1e-12)
+    un = un * (ref / cur)
+    return un.to(update.dtype)
+
+
+class MuonWithAuxAdamPE(torch.optim.Optimizer):
+    """Muon for hidden matrices, auxiliary AdamW for the remaining parameters."""
+
+    def __init__(self, param_groups: list, *, qkv_split_dims=None, batch_muon_updates: bool = True):
+        if not param_groups:
+            raise ValueError("MuonWithAuxAdamPE requires at least one parameter group.")
+        self.qkv_split_dims = dict(qkv_split_dims or {})
+        self.batch_muon_updates = bool(batch_muon_updates)
+        super().__init__(param_groups, defaults={})
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            if group.get("use_muon", False):
+                self._step_muon_group(group)
+            else:
+                self._step_adamw_group(group)
+        return loss
+
+    @torch.no_grad()
+    def _step_muon_group(self, group: dict) -> None:
+        lr = float(group["lr"])
+        weight_decay = float(group.get("weight_decay", 0.0))
+        beta = float(group.get("momentum", 0.95))
+        ns_steps = int(group.get("ns_steps", 5))
+        nesterov = bool(group.get("nesterov", True))
+        # EXPERIMENTAL: 'muon' (default, unchanged) | 'normuon' | 'adamuon'
+        variant = str(group.get("variant", "muon"))
+        var_beta2 = float(group.get("variant_beta2", 0.95))
+        var_eps = float(group.get("variant_eps", 1e-8))
+
+        batches = defaultdict(list)
+        for param in group["params"]:
+            if param.grad is None:
+                continue
+            grad = param.grad
+            if grad.is_sparse:
+                raise RuntimeError("MuonWithAuxAdamPE does not support sparse gradients.")
+            state = self.state[param]
+            if len(state) == 0:
+                state["momentum_buffer"] = torch.zeros_like(param)
+
+            qkv_split = self.qkv_split_dims.get(id(param))
+            if (
+                self.batch_muon_updates
+                and variant == "muon"  # variants keep per-param second-moment state -> per-param path
+                and qkv_split is None
+                and param.ndim == 2
+                and grad.ndim == 2
+            ):
+                batches[_same_shape_batch_key(param, grad)].append(param)
+            else:
+                self._step_one_muon_param(
+                    param,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    beta=beta,
+                    ns_steps=ns_steps,
+                    nesterov=nesterov,
+                    qkv_split=qkv_split,
+                    variant=variant,
+                    variant_beta2=var_beta2,
+                    variant_eps=var_eps,
+                )
+
+        for params in batches.values():
+            if len(params) == 1:
+                self._step_one_muon_param(
+                    params[0],
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    beta=beta,
+                    ns_steps=ns_steps,
+                    nesterov=nesterov,
+                    qkv_split=None,
+                    variant=variant,
+                    variant_beta2=var_beta2,
+                    variant_eps=var_eps,
+                )
+            else:
+                self._step_batched_muon_params(
+                    params,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    beta=beta,
+                    ns_steps=ns_steps,
+                    nesterov=nesterov,
+                )
+
+    def _step_one_muon_param(
+        self,
+        param: torch.nn.Parameter,
+        *,
+        lr: float,
+        weight_decay: float,
+        beta: float,
+        ns_steps: int,
+        nesterov: bool,
+        qkv_split,
+        variant: str = "muon",
+        variant_beta2: float = 0.95,
+        variant_eps: float = 1e-8,
+    ) -> None:
+        grad = param.grad
+        if grad is None:
+            return
+        state = self.state[param]
+        update = muon_update(
+            grad,
+            state["momentum_buffer"],
+            beta=beta,
+            ns_steps=ns_steps,
+            nesterov=nesterov,
+            qkv_split=qkv_split,
+        )
+        if variant != "muon":
+            update = _apply_second_moment_variant(
+                update.reshape_as(param), state,
+                variant=variant, beta2=variant_beta2, eps=variant_eps,
+            )
+        if weight_decay:
+            param.mul_(1.0 - lr * weight_decay)
+        param.add_(update.reshape_as(param), alpha=-lr)
+
+    def _step_batched_muon_params(
+        self,
+        params: list,
+        *,
+        lr: float,
+        weight_decay: float,
+        beta: float,
+        ns_steps: int,
+        nesterov: bool,
+    ) -> None:
+        grads = [param.grad for param in params]
+        if any(grad is None for grad in grads):
+            raise RuntimeError("Batched Muon received a parameter without a gradient.")
+
+        checked_grads = [grad for grad in grads if grad is not None]
+        grad_stack = torch.stack(checked_grads)
+        momentum_stack = torch.stack(
+            [self.state[param]["momentum_buffer"] for param in params]
+        )
+        momentum_stack.lerp_(grad_stack, 1.0 - float(beta))
+        for param, momentum in zip(params, momentum_stack):
+            self.state[param]["momentum_buffer"].copy_(momentum)
+
+        update_stack = (
+            torch.lerp(grad_stack, momentum_stack, float(beta))
+            if nesterov
+            else momentum_stack
+        )
+        update_stack = _polar_express_orthogonalize_batched(update_stack, steps=ns_steps)
+        update_stack = update_stack * _aspect_ratio_scale(update_stack[0])
+        if update_stack.dtype != params[0].dtype:
+            update_stack = update_stack.to(params[0].dtype)
+
+        if weight_decay:
+            torch._foreach_mul_(params, 1.0 - lr * weight_decay)
+        torch._foreach_add_(params, list(update_stack.unbind(0)), alpha=-lr)
+
+    @torch.no_grad()
+    def _step_adamw_group(self, group: dict) -> None:
+        lr = float(group["lr"])
+        beta1, beta2 = group.get("betas", (0.9, 0.999))
+        beta1 = float(beta1)
+        beta2 = float(beta2)
+        eps = float(group.get("eps", 1e-8))
+        weight_decay = float(group.get("weight_decay", 0.0))
+
+        for param in group["params"]:
+            if param.grad is None:
+                continue
+            grad = param.grad
+            if grad.is_sparse:
+                raise RuntimeError("MuonWithAuxAdamPE does not support sparse gradients.")
+            state = self.state[param]
+            if len(state) == 0:
+                state["exp_avg"] = torch.zeros_like(param)
+                state["exp_avg_sq"] = torch.zeros_like(param)
+                state["step"] = 0
+
+            exp_avg = state["exp_avg"]
+            exp_avg_sq = state["exp_avg_sq"]
+            state["step"] += 1
+            step = int(state["step"])
+
+            exp_avg.lerp_(grad, 1.0 - beta1)
+            exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+
+            if weight_decay:
+                param.mul_(1.0 - lr * weight_decay)
+
+            bias_correction1 = 1.0 - beta1**step
+            bias_correction2 = 1.0 - beta2**step
+            denom = (exp_avg_sq.sqrt() / (bias_correction2**0.5)).add_(eps)
+            param.addcdiv_(exp_avg, denom, value=-(lr / bias_correction1))
+
+
+# --------------------------------------------------------------------------------------
+# Loss = cross-entropy on shifted/selected targets + z-loss
+# --------------------------------------------------------------------------------------
+def compute_loss(logits, labels, z_weight):
+    V = logits.size(-1)
+    flat_logits = logits.reshape(-1, V)
+    flat_labels = labels.reshape(-1)
+    valid = flat_labels != -100
+    if valid.sum() == 0:
+        return logits.sum() * 0.0, torch.tensor(0.0, device=logits.device)
+    sel_logits = flat_logits[valid]
+    sel_labels = flat_labels[valid]
+    ce = F.cross_entropy(sel_logits, sel_labels)
+    # z-loss: penalise large log-partition (PaLM-style), stabilises the softmax.
+    z = torch.logsumexp(sel_logits, dim=-1)
+    zloss = z_weight * (z ** 2).mean()
+    return ce + zloss, ce.detach()
+
+
+# --------------------------------------------------------------------------------------
+# Validation (MNTP loss, fixed mask ratio, separate RNG so training is untouched)
+# --------------------------------------------------------------------------------------
+@torch.no_grad()
+def validate(model, val_seqs, special_set, args, device, mask_id, vocab_size, amp_dtype):
+    model.eval()
+    gen = torch.Generator(device=device).manual_seed(1234)
+    M = args.micro_batch
+    total_ce, total_tok = 0.0, 0
+    base = model.module if isinstance(model, DDP) else model
+    base.model.is_causal = False  # bidirectional for MNTP
+    for i in range(0, val_seqs.size(0), M):
+        batch = val_seqs[i : i + M].to(device)
+        special_mask = torch.zeros_like(batch, dtype=torch.bool)
+        for sid in special_set:
+            special_mask |= batch == sid
+        corrupted, labels = make_masked_batch(
+            batch, special_mask, args.mask_end, vocab_size, mask_id,
+            args.random_ratio, args.keep_ratio, gen)
+        attn = torch.ones_like(corrupted)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            out = base(input_ids=corrupted, attention_mask=attn, return_dict=True)
+        V = out.logits.size(-1)
+        fl = out.logits.reshape(-1, V)
+        fy = labels.reshape(-1)
+        valid = fy != -100
+        if valid.sum() == 0:
+            continue
+        ce = F.cross_entropy(fl[valid], fy[valid], reduction="sum")
+        total_ce += ce.item()
+        total_tok += int(valid.sum().item())
+    model.train()
+    if total_tok == 0:
+        return float("nan")
+    # aggregate across ranks
+    if is_dist():
+        t = torch.tensor([total_ce, total_tok], device=device)
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+        total_ce, total_tok = t[0].item(), t[1].item()
+    return total_ce / total_tok
+
+
+# --------------------------------------------------------------------------------------
+# Checkpoint saving
+#
+# We do NOT use transformers' save_pretrained for the weights, because in recent
+# versions it fails on this baseline twice over:
+#   1. config.save_pretrained() calls the custom ModelConfig.to_json_file() with a
+#      use_diff kwarg that the override does not accept ->
+#        TypeError: ModelConfig.to_json_file() got an unexpected keyword argument 'use_diff'
+#   2. the output head weight (lm_head.nonlinearity.<n>.weight) shares storage with the
+#      input embedding (model.embedding.word_embedding.weight), but the model class never
+#      declares _tied_weights_keys, so save_pretrained refuses to serialize the shared
+#      tensors -> RuntimeError: ... contained shared tensors ... not properly defined.
+#
+# Instead we write the full state dict ourselves with torch.save. The pickle serializer
+# preserves shared storage natively, so BOTH tied names are written (no dedup, no missing
+# keys) and each is loaded explicitly on reload -- so correctness never depends on a tie
+# being re-established. The checkpoint reloads with a plain
+# AutoModel.from_pretrained(..., trust_remote_code=True). config.json + the custom
+# modeling code are copied verbatim from the repo (the architecture is unchanged by
+# training), which also sidesteps the broken to_json_file path entirely.
+# --------------------------------------------------------------------------------------
+def save_hf_checkpoint(base, tokenizer, out_dir, repo, rank):
+    if rank != 0:
+        return
+    from huggingface_hub import hf_hub_download
+
+    os.makedirs(out_dir, exist_ok=True)
+
+    # 1) Weights: full state dict as pytorch_model.bin. torch.save keeps the tied
+    #    embedding/output weights pointing at one storage, and both names are present.
+    torch.save(base.state_dict(), os.path.join(out_dir, "pytorch_model.bin"))
+
+    # 2) Tokenizer (a standard HF tokenizer; its save_pretrained has no custom override).
+    tokenizer.save_pretrained(out_dir)
+
+    # 3) Canonical config.json + modeling code straight from the repo (cached after the
+    #    first download) so the checkpoint always loads with trust_remote_code=True.
+    for fn in ["configuration_gpt_bert.py", "modeling_gpt_bert.py", "config.json"]:
+        try:
+            src = hf_hub_download(repo, fn)
+            with open(src, "rb") as fsrc, open(os.path.join(out_dir, fn), "wb") as fdst:
+                fdst.write(fsrc.read())
+        except Exception as e:
+            print(f"   (warning) could not refresh {fn} in {out_dir}: {e}", flush=True)
+
+
+# --------------------------------------------------------------------------------------
+# BabyLM submission checkpoints
+# --------------------------------------------------------------------------------------
+# The challenge requires checkpoints at fixed "total words processed" milestones, named
+# chck_<N>M, where N is millions of words/tokens seen (repeats count). The eval pipeline
+# loads these by revision/name (eval_zero_shot_fast_all_revisions.sh loops chck_${i}M,
+# and collate_preds assumes the chck_*M scheme), so the names must match exactly.
+#   * all tracks:        every 1M for the first 10M  -> 1,2,...,10
+#                        every 10M up to 100M        -> 20,30,...,100
+#   * strict (not -small): additionally every 100M up to 1000M -> 200,...,1000
+def babylm_milestones(track):
+    ms = list(range(1, 11))                    # 1..10M
+    ms += list(range(20, 101, 10))             # 20..100M
+    if track != "strict-small":
+        ms += list(range(200, 1001, 100))      # 200..1000M (strict / larger budgets)
+    return ms
+
+
+def push_checkpoint_branch(local_dir, repo_id, revision, rank):
+    """Optional: upload a saved checkpoint folder to `repo_id` on a branch named `revision`.
+    This is the canonical submission layout -- one HF revision per checkpoint. Best-effort."""
+    if rank != 0 or not repo_id:
+        if rank == 0 and not repo_id:
+            print("   (push) --hub_repo not set; skipping push.", flush=True)
+        return
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi()
+        api.create_repo(repo_id, exist_ok=True)
+        try:
+            api.create_branch(repo_id, branch=revision, exist_ok=True)
+        except Exception:
+            pass  # branch may already exist on older hub clients without exist_ok
+        api.upload_folder(folder_path=local_dir, repo_id=repo_id, revision=revision,
+                          commit_message=f"BabyLM checkpoint {revision}")
+        print(f"   (push) uploaded {revision} -> {repo_id}", flush=True)
+    except Exception as e:
+        print(f"   (push) failed for {revision}: {e}", flush=True)
+
+
+# --------------------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------------------
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--repo", default="BabyLM-community/babylm-baseline-10m-gpt-bert-causal-focus",
+                   help="HF repo to copy architecture + tokenizer from.")
+    p.add_argument("--train_dir", required=True)
+    p.add_argument("--dev_dir", required=True)
+    p.add_argument("--output_dir", default="./gpt-bert-causal-focus-repro")
+
+    # recipe (defaults = model card values)
+    p.add_argument("--tokens_per_step", type=int, default=16384)
+    p.add_argument("--total_steps", type=int, default=9914)
+    p.add_argument("--lr", type=float, default=7e-3)
+    p.add_argument("--warmup_frac", type=float, default=0.016)
+    p.add_argument("--weight_decay", type=float, default=0.1)
+    p.add_argument("--beta1", type=float, default=0.9)
+    p.add_argument("--beta2", type=float, default=0.98)
+    p.add_argument("--eps", type=float, default=1e-8)
+    p.add_argument("--grad_clip", type=float, default=2.0)
+    p.add_argument("--z_loss", type=float, default=1e-4)
+    p.add_argument("--mask_start", type=float, default=0.30)
+    p.add_argument("--mask_end", type=float, default=0.15)
+    p.add_argument("--random_ratio", type=float, default=0.10)
+    p.add_argument("--keep_ratio", type=float, default=0.10)
+    p.add_argument("--causal_per_masked", type=int, default=15, help="15 -> 15:1 causal:masked (causal-focus).")
+    p.add_argument("--masked_per_causal", type=int, default=0, help="If >0, masked-focus: masked micro-steps per causal one (15 -> masked-focus).")
+
+    # ---- optimizer selection (EXPERIMENTAL) -------------------------------------------
+    # Default stays 'lamb' so existing runs are byte-for-byte unchanged. '--optimizer muon'
+    # switches the hidden matrix weights to Muon (Polar Express orthogonalization) with an
+    # auxiliary AdamW path for embeddings / LM head / norms / biases.
+    p.add_argument("--optimizer", choices=["lamb", "muon", "normuon", "adamuon"], default="lamb",
+                   help="Which optimizer to use. 'lamb' (default, unchanged), 'muon' (experimental), "
+                        "'normuon' (Muon + per-neuron second moment, Li et al. 2025), or "
+                        "'adamuon' (Muon + element-wise second moment, Si et al. 2025). "
+                        "normuon/adamuon are norm-preserving here, so --muon_lr keeps the same scale.")
+    p.add_argument("--muon_beta2", type=float, default=0.95,
+                   help="[normuon/adamuon] EMA decay for the post-orthogonalization second moment.")
+    p.add_argument("--muon_eps2", type=float, default=1e-8,
+                   help="[normuon/adamuon] Epsilon inside the second-moment normalization.")
+    p.add_argument("--tail_avg_frac", type=float, default=0.0,
+                   help="If >0, keep a running average of the weights over the final FRAC of steps "
+                        "(cooldown averaging) and save it to <output_dir>/model_tail_avg as an extra "
+                        "model. 0 = off (default, unchanged behavior). Typical: 0.15-0.25.")
+    p.add_argument("--tail_avg_every", type=int, default=10,
+                   help="Update the tail average every N optimizer steps (cheap subsampling).")
+    p.add_argument("--muon_lr", type=float, default=0.02,
+                   help="Muon learning rate for hidden matrix weights (peak; scheduled by --warmup_frac/cosine).")
+    p.add_argument("--muon_momentum", type=float, default=0.95, help="Muon momentum (beta).")
+    p.add_argument("--muon_weight_decay", type=float, default=0.1, help="Decoupled weight decay for the Muon group.")
+    p.add_argument("--muon_ns_steps", type=int, default=5,
+                   help="Polar Express / Newton-Schulz iteration count per step.")
+    p.add_argument("--muon_nesterov", action=argparse.BooleanOptionalAction, default=True,
+                   help="Use Nesterov-style momentum in the Muon update.")
+    p.add_argument("--muon_split_qkv", action=argparse.BooleanOptionalAction, default=True,
+                   help="Split fused GPT-2-style attn.c_attn.weight into Q/K/V before orthogonalizing.")
+    p.add_argument("--muon_batch_updates", action=argparse.BooleanOptionalAction, default=True,
+                   help="Batch same-shape Muon matrices through a single orthogonalization call.")
+    # Auxiliary AdamW (the non-Muon params). Defaults fall back to the shared --lr/--betas/--eps.
+    p.add_argument("--muon_aux_lr", type=float, default=None,
+                   help="AdamW LR for the auxiliary (embedding/head/norm/bias) group. Default: --lr.")
+    p.add_argument("--muon_aux_weight_decay", type=float, default=None,
+                   help="Weight decay for the auxiliary decay group. Default: --weight_decay.")
+
+    # sequence-length curriculum boundaries (fractions of total steps)
+    p.add_argument("--phase1_frac", type=float, default=0.60)  # seq 128
+    p.add_argument("--phase2_frac", type=float, default=0.80)  # seq 256, then 512
+
+    # systems
+    p.add_argument("--micro_batch", type=int, default=8,
+                   help="Sequences per GPU per micro-step. micro_batch*num_gpus must divide 32.")
+    p.add_argument("--precision", choices=["bf16", "fp16", "fp32"], default="bf16")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--val_every", type=int, default=1000)
+    p.add_argument("--val_words", type=int, default=1_000_000, help="Words of dev used for validation.")
+    p.add_argument("--full_dev", action="store_true", help="Validate on the entire dev set.")
+    p.add_argument("--val_seq_len", type=int, default=128)
+    p.add_argument("--save_every", type=int, default=0, help="0 = only save final model.")
+    # ---- BabyLM submission checkpoints (opt-in; independent of --save_every) ----------
+    p.add_argument("--track", choices=["strict", "strict-small"], default="strict-small",
+                   help="Selects the BabyLM chck_<N>M milestone schedule. strict-small: 1..10M "
+                        "then 20..100M. strict: additionally 200..1000M.")
+    p.add_argument("--babylm_checkpoints", action="store_true",
+                   help="Also save submission-format checkpoints named chck_<N>M at the BabyLM "
+                        "word-count milestones (uses the same tok-per-step accounting as logging).")
+    p.add_argument("--babylm_ckpt_dir", default=None,
+                   help="Where to write chck_<N>M folders (default: <output_dir>/babylm_checkpoints).")
+    p.add_argument("--push_to_hub", action="store_true",
+                   help="After saving each chck_<N>M, push it to a branch of --hub_repo (and the final "
+                        "model to main). This is the canonical submission layout.")
+    p.add_argument("--hub_repo", default=None,
+                   help="HF repo id for branch pushes, e.g. your-user/your-model.")
+    p.add_argument("--retokenize", action="store_true")
+    args = p.parse_args()
+
+    rank, world_size, local_rank, device = setup_distributed()
+    torch.manual_seed(args.seed + rank)
+    np.random.seed(args.seed + rank)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    if rank == 0:
+        # record the exact configuration so sweep tooling can reproduce/report runs
+        with open(os.path.join(args.output_dir, "args.json"), "w") as f:
+            json.dump(vars(args), f, indent=2, sort_keys=True)
+
+    # ---- pull architecture + tokenizer (no pretrained weights) -----------------------
+    from transformers import AutoConfig, AutoModelForMaskedLM, AutoTokenizer
+    from huggingface_hub import hf_hub_download
+
+    log(rank, f"[1/5] Fetching architecture + tokenizer from {args.repo}")
+    config = AutoConfig.from_pretrained(args.repo, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.repo)
+    if rank == 0:
+        # make the saved checkpoint a complete trust_remote_code model
+        for fn in ["configuration_gpt_bert.py", "modeling_gpt_bert.py", "config.json"]:
+            try:
+                src = hf_hub_download(args.repo, fn)
+                with open(src, "rb") as fsrc, open(os.path.join(args.output_dir, fn), "wb") as fdst:
+                    fdst.write(fsrc.read())
+            except Exception as e:
+                log(rank, f"   (warning) could not fetch {fn}: {e}")
+    barrier()
+
+    cls_id = tokenizer.cls_token_id if tokenizer.cls_token_id is not None else tokenizer.bos_token_id
+    sep_id = tokenizer.sep_token_id if tokenizer.sep_token_id is not None else tokenizer.eos_token_id
+    mask_id = tokenizer.mask_token_id
+    assert mask_id is not None, "Tokenizer has no [MASK] token; cannot train the masked objective."
+    assert cls_id is not None and sep_id is not None, "Tokenizer missing CLS/SEP (or BOS/EOS)."
+    vocab_size = config.vocab_size
+    special_set = [s for s in {cls_id, sep_id} if s is not None]
+
+    # ---- build the model (fresh random init, exact baseline architecture) ------------
+    log(rank, "[2/5] Building model (random init)")
+    model = AutoModelForMaskedLM.from_config(config, trust_remote_code=True)
+    model.to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    log(rank, f"   parameters: {n_params/1e6:.1f}M")
+    if is_dist():
+        model = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None)
+    base = model.module if isinstance(model, DDP) else model
+
+    # ---- data ------------------------------------------------------------------------
+    log(rank, "[3/5] Preparing data")
+    train_stream = build_token_stream(
+        args.train_dir, tokenizer, sep_id,
+        os.path.join(args.output_dir, "cache_train_tokens.npy"), rank, args.retokenize)
+    dev_words = None if args.full_dev else args.val_words
+    dev_stream = build_token_stream(
+        args.dev_dir, tokenizer, sep_id,
+        os.path.join(args.output_dir, f"cache_dev_tokens{'_full' if args.full_dev else ''}.npy"),
+        rank, args.retokenize, max_words=dev_words)
+    barrier()
+    val_seqs = pack(dev_stream, args.val_seq_len, cls_id, sep_id, device)
+    log(rank, f"   validation sequences: {val_seqs.size(0)} x {args.val_seq_len}")
+
+    # sanity on the batching constraint
+    smallest_batch_seqs = args.tokens_per_step // 512
+    block = args.micro_batch * world_size
+    if smallest_batch_seqs % block != 0:
+        log(rank, f"!! micro_batch*num_gpus ({block}) must divide {smallest_batch_seqs} "
+                  f"(=tokens_per_step/512). Pick micro_batch so that holds.")
+        sys.exit(1)
+
+    # pre-pack the three curriculum lengths
+    batchers = {}
+    for L in (128, 256, 512):
+        seqs = pack(train_stream, L, cls_id, sep_id, device)
+        batchers[L] = SeqBatcher(seqs, args.micro_batch, rank, world_size, seed=args.seed)
+        log(rank, f"   train sequences @ L={L}: {seqs.size(0)}")
+
+    # ---- optimizer -------------------------------------------------------------------
+    if args.optimizer in ("muon", "normuon", "adamuon"):
+        # Muon for hidden matrix weights + auxiliary AdamW for embeddings/head/norms/biases.
+        # normuon/adamuon reuse the exact same path and add an opt-in second-moment
+        # rescaling after orthogonalization (see _apply_second_moment_variant).
+        aux_lr = args.lr if args.muon_aux_lr is None else args.muon_aux_lr
+        aux_wd = args.weight_decay if args.muon_aux_weight_decay is None else args.muon_aux_weight_decay
+        muon_groups = build_muon_pe_param_groups(
+            base,
+            aux_lr=aux_lr,
+            aux_weight_decay=aux_wd,
+            aux_betas=(args.beta1, args.beta2),
+            aux_eps=args.eps,
+            muon_lr=args.muon_lr,
+            muon_weight_decay=args.muon_weight_decay,
+            muon_momentum=args.muon_momentum,
+            muon_ns_steps=args.muon_ns_steps,
+            muon_nesterov=args.muon_nesterov,
+            split_qkv=args.muon_split_qkv,
+        )
+        for g in muon_groups.param_groups:
+            if g.get("use_muon", False):
+                g["variant"] = args.optimizer          # 'muon' | 'normuon' | 'adamuon'
+                g["variant_beta2"] = args.muon_beta2
+                g["variant_eps"] = args.muon_eps2
+        optim = MuonWithAuxAdamPE(
+            muon_groups.param_groups,
+            qkv_split_dims=muon_groups.qkv_split_dims,
+            batch_muon_updates=args.muon_batch_updates,
+        )
+        log(rank, f"   optimizer: {args.optimizer} (Polar Express) | muon tensors={muon_groups.muon_tensors} "
+                  f"| aux tensors={muon_groups.aux_tensors} | qkv_split={muon_groups.qkv_split_tensors} "
+                  f"| muon_lr={args.muon_lr:g} aux_lr={aux_lr:g} ns_steps={args.muon_ns_steps}"
+                  + (f" | beta2={args.muon_beta2:g} (per-param path; batching off for variants)"
+                     if args.optimizer != "muon" else ""))
+    else:
+        decay, no_decay = [], []
+        for n_, prm in base.named_parameters():
+            (no_decay if prm.ndim <= 1 else decay).append(prm)
+        optim = Lamb(
+            [{"params": decay, "weight_decay": args.weight_decay},
+             {"params": no_decay, "weight_decay": 0.0}],
+            lr=args.lr, betas=(args.beta1, args.beta2), eps=args.eps)
+        log(rank, "   optimizer: LAMB")
+
+    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}[args.precision]
+    if amp_dtype is torch.bfloat16 and device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        log(rank, "   bf16 unsupported here -> falling back to fp16")
+        amp_dtype = torch.float16
+    scaler = torch.cuda.amp.GradScaler(enabled=(amp_dtype is torch.float16))
+
+    p1 = int(args.phase1_frac * args.total_steps)
+    p2 = int(args.phase2_frac * args.total_steps)
+
+    def seq_len_for(step):
+        return 128 if step < p1 else (256 if step < p2 else 512)
+
+    train_gen = torch.Generator(device=device).manual_seed(args.seed + 1000 + rank)
+
+    log(rank, "[4/5] Training")
+    base.train()
+    global_micro = 0
+    t0 = time.time()
+
+    # ---- optional cooldown weight averaging (rank 0 only; off by default) -------------
+    tail_avg, tail_cnt = None, 0
+    tail_start = args.total_steps + 1
+    if args.tail_avg_frac > 0 and rank == 0:
+        tail_start = max(0, int((1.0 - args.tail_avg_frac) * args.total_steps))
+        tail_avg = {}
+        log(rank, f"[tail-avg] averaging weights every {args.tail_avg_every} steps "
+                  f"from step {tail_start} to {args.total_steps - 1}")
+
+    # BabyLM submission checkpoint schedule (snapshots at total-words-processed milestones)
+    babylm_ms = babylm_milestones(args.track) if args.babylm_checkpoints else []
+    babylm_idx = 0
+    babylm_dir = args.babylm_ckpt_dir or os.path.join(args.output_dir, "babylm_checkpoints")
+    if args.babylm_checkpoints:
+        log(rank, f"[ckpt] BabyLM '{args.track}' milestones (M words): {babylm_ms}")
+        log(rank, f"[ckpt] writing chck_<N>M folders under: {babylm_dir}")
+
+    for step in range(args.total_steps):
+        L = seq_len_for(step)
+        batch_seqs_global = args.tokens_per_step // L
+        accum = batch_seqs_global // block  # micro-steps per optimizer step on this rank
+        # linear mask-ratio schedule 0.30 -> 0.15
+        frac = step / max(1, args.total_steps - 1)
+        mask_ratio = args.mask_start + (args.mask_end - args.mask_start) * frac
+
+        optim.zero_grad(set_to_none=True)
+        for g in optim.param_groups:
+            # Per-group base LR: Muon groups carry their own 'base_lr' (muon_lr / aux_lr);
+            # the LAMB path has no 'base_lr', so it falls back to args.lr (unchanged behavior).
+            g["lr"] = g.get("base_lr", args.lr) * lr_scale(step, args.total_steps, args.warmup_frac)
+
+        running_ce, running_n = 0.0, 0
+        for micro in range(accum):
+            obj = objective_for(global_micro, args.causal_per_masked, args.masked_per_causal)
+            global_micro += 1
+            batch = batchers[L].next_micro().to(device)
+
+            if obj == "masked":
+                special_mask = torch.zeros_like(batch, dtype=torch.bool)
+                for sid in special_set:
+                    special_mask |= batch == sid
+                inp, labels = make_masked_batch(
+                    batch, special_mask, mask_ratio, vocab_size, mask_id,
+                    args.random_ratio, args.keep_ratio, train_gen)
+                base.model.is_causal = False
+            else:
+                inp, labels = make_causal_batch(batch)
+                base.model.is_causal = True
+
+            attn = torch.ones_like(inp)
+            last_micro = micro == accum - 1
+            sync_ctx = model.no_sync() if (isinstance(model, DDP) and not last_micro) else _nullcontext()
+            with sync_ctx:
+                with torch.autocast(device_type=device.type, dtype=amp_dtype,
+                                    enabled=amp_dtype is not None):
+                    out = base(input_ids=inp, attention_mask=attn, return_dict=True)
+                    loss, ce = compute_loss(out.logits, labels, args.z_loss)
+                    loss = loss / accum
+                scaler.scale(loss).backward()
+            running_ce += float(ce) * 1
+            running_n += 1
+
+        if amp_dtype is torch.float16:
+            scaler.unscale_(optim)
+        torch.nn.utils.clip_grad_norm_(base.parameters(), args.grad_clip)
+        scaler.step(optim)
+        scaler.update()
+
+        if tail_avg is not None and step >= tail_start and (
+            step % max(1, args.tail_avg_every) == 0 or step == args.total_steps - 1
+        ):
+            tail_cnt += 1
+            for n_, p_ in base.named_parameters():
+                t = p_.detach().float().cpu()
+                if n_ in tail_avg:
+                    tail_avg[n_].add_((t - tail_avg[n_]) / tail_cnt)
+                else:
+                    tail_avg[n_] = t.clone()
+
+        if step % 50 == 0 or step == args.total_steps - 1:
+            tok_seen = (step + 1) * args.tokens_per_step
+            dt = time.time() - t0
+            log(rank, f"   step {step:5d}/{args.total_steps} | L={L} | accum={accum} "
+                      f"| lr={optim.param_groups[0]['lr']:.2e} | mask={mask_ratio:.3f} "
+                      f"| ce~{running_ce/max(1,running_n):.3f} | {tok_seen/1e6:.1f}M tok "
+                      f"| {dt:.0f}s")
+
+        if args.val_every > 0 and step > 0 and step % args.val_every == 0:
+            vl = validate(model, val_seqs, special_set, args, device, mask_id, vocab_size, amp_dtype)
+            log(rank, f"   >> validation MNTP loss @ step {step}: {vl:.4f}")
+
+        if args.save_every > 0 and step > 0 and step % args.save_every == 0:
+            save_hf_checkpoint(base, tokenizer,
+                               os.path.join(args.output_dir, f"checkpoint-{step}"),
+                               args.repo, rank)
+
+        # ---- BabyLM submission checkpoints: snapshot at total-words milestones --------
+        if args.babylm_checkpoints:
+            tok_seen_M = ((step + 1) * args.tokens_per_step) / 1e6
+            while babylm_idx < len(babylm_ms) and tok_seen_M >= babylm_ms[babylm_idx]:
+                m = babylm_ms[babylm_idx]
+                ckpt_path = os.path.join(babylm_dir, f"chck_{m}M")
+                prev_causal = base.model.is_causal
+                base.model.is_causal = False  # save in the canonical masked-capable mode
+                save_hf_checkpoint(base, tokenizer, ckpt_path, args.repo, rank)
+                base.model.is_causal = prev_causal
+                log(rank, f"   [ckpt] chck_{m}M saved ({tok_seen_M:.1f}M tok) -> {ckpt_path}")
+                if args.push_to_hub:
+                    push_checkpoint_branch(ckpt_path, args.hub_repo, f"chck_{m}M", rank)
+                babylm_idx += 1
+            barrier()
+
+    # ---- final eval + save -----------------------------------------------------------
+    vl = validate(model, val_seqs, special_set, args, device, mask_id, vocab_size, amp_dtype)
+    log(rank, f"[5/5] Final validation MNTP loss: {vl:.4f}")
+    if rank == 0:
+        base.model.is_causal = False  # save in the canonical masked-capable mode
+        save_hf_checkpoint(base, tokenizer, args.output_dir, args.repo, rank)
+        log(rank, f"Saved HF checkpoint to {args.output_dir}")
+        log(rank, "Load with: AutoModelForCausalLM.from_pretrained(dir, trust_remote_code=True)")
+        if args.push_to_hub:
+            push_checkpoint_branch(args.output_dir, args.hub_repo, "main", rank)
+
+        # ---- extra artifact: cooldown-averaged weights (does not touch the final model)
+        if tail_avg is not None and tail_cnt > 0:
+            sd_backup = {k: v.detach().clone() for k, v in base.state_dict().items()}
+            merged = {k: tail_avg[k].to(v.dtype) if k in tail_avg else v
+                      for k, v in sd_backup.items()}
+            base.load_state_dict(merged, strict=True)
+            tail_dir = os.path.join(args.output_dir, "model_tail_avg")
+            save_hf_checkpoint(base, tokenizer, tail_dir, args.repo, rank)
+            base.load_state_dict(sd_backup, strict=True)
+            log(rank, f"[tail-avg] saved average of {tail_cnt} snapshots "
+                      f"(last {args.tail_avg_frac:.0%} of steps) -> {tail_dir}")
+
+    if is_dist():
+        dist.destroy_process_group()
+
+
+class _nullcontext:
+    def __enter__(self):
+        return None
+    def __exit__(self, *a):
+        return False
+
+
+if __name__ == "__main__":
+    main()
